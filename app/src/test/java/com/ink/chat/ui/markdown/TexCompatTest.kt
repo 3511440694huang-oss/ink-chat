@@ -31,6 +31,7 @@ class TexCompatTest {
         is TexNode.Accent -> textOf(n.body)
         is TexNode.Boxed -> textOf(n.body)
         is TexNode.Stacked -> textOf(n.base)
+        is TexNode.SizedDelim -> n.text
     }
 
     private fun renderText(tex: String): String = textOf(TexParser.parse(tex))
@@ -66,6 +67,7 @@ class TexCompatTest {
             "\\wedge", "\\vee", "\\lnot", "\\top", "\\bot", "\\vdash", "\\dashv", "\\preceq", "\\succeq",
             "\\sqcup", "\\sqcap", "\\bigcirc", "\\bigoplus", "x\\hspace{1em}y", "\\mathbf{Q}",
             "\\left\\{ x \\right.", "\\left. y \\right|",
+            "\\ce{2H2O + O2 ->2H2O}", "\\xrightarrow{\\text{高温}}", "\\Bigg\\{ y \\Bigg\\}",
         )
         val residues = corpus.mapNotNull { tex ->
             val t = runCatching { renderText(tex) }.getOrElse { "THROW: $it" }
@@ -128,10 +130,43 @@ class TexCompatTest {
     }
 
     @Test
-    fun bigDelimModifierIgnored() {
+    fun bigDelimSized() {
+        val node = TexParser.parse("\\big( x \\big)")
+        val sd = (node as? TexNode.Group)?.nodes?.filterIsInstance<TexNode.SizedDelim>()?.firstOrNull()
+        assertTrue("expect SizedDelim", sd != null)
+        assertEquals("(", sd!!.text)
+        assertTrue("heightEm > 1", sd.heightEm > 1f)
         val t = renderText("\\big( x \\big)")
         assertTrue("no residue: $t", !t.contains("big"))
         assertEquals("( x )", t)
+    }
+
+    // —— 3) M5.8 新增：mhchem / 长箭头 ——
+
+    @Test
+    fun mhchemCeSubscripts() {
+        val t = renderText("\\ce{2H2O + O2 ->2H2O}")
+        assertTrue("no ce residue: $t", !t.contains("ce"))
+        assertTrue("subscript: $t", t.contains("H_{2}"))
+        assertTrue("arrow: $t", t.contains("→"))
+    }
+
+    @Test
+    fun xarrowStacked() {
+        val node = TexParser.parse("\\xrightarrow{\\text{高温}}")
+        val st = (node as? TexNode.Group)?.nodes?.filterIsInstance<TexNode.Stacked>()?.firstOrNull()
+        assertTrue("expect Stacked", st != null)
+        assertEquals("→", textOf(st!!.base))
+        assertEquals("高温", textOf(st.top!!))
+    }
+
+    @Test
+    fun xarrowWithBelow() {
+        val node = TexParser.parse("\\xrightarrow[加热]{催化剂}")
+        val st = (node as? TexNode.Group)?.nodes?.filterIsInstance<TexNode.Stacked>()?.firstOrNull()
+        assertTrue("expect Stacked", st != null)
+        assertEquals("加热", textOf(st!!.bottom!!))
+        assertEquals("催化剂", textOf(st.top!!))
     }
 
     // —— 3) 行内 Unicode 降级 ——
@@ -147,6 +182,8 @@ class TexCompatTest {
         assertEquals("[", TexUnicode.toUnicode("\\Big["))
         assertEquals(" x", TexUnicode.toUnicode("{\\bf x}"))
         assertEquals("x", TexUnicode.toUnicode("{\\bf{x}}"))
+        assertEquals("2H₂O", TexUnicode.toUnicode("\\ce{2H2O}"))
+        assertTrue(TexUnicode.toUnicode("\\xrightarrow{高温}").contains("→"))
     }
 
     @Test

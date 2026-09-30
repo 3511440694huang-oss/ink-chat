@@ -122,6 +122,22 @@ internal object TexUnicode {
                 "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr" -> ""
                 // 方框 / 标注 / 上下叠（M5.7）
                 "boxed", "underbrace", "overbrace" -> group()
+                // mhchem（M5.8）：\ce / \pu → 元素下标化文本，再走 Unicode 近似
+                "ce", "pu" -> Conv(TexParser.ceToTex(rawGroup())).run()
+                // 长箭头（M5.8）：\xrightarrow[下]{上} 等
+                "xrightarrow", "xleftarrow", "xleftrightarrow" -> {
+                    var below: String? = null
+                    if (i < s.length && s[i] == '[') {
+                        i++
+                        val sb = StringBuilder()
+                        while (i < s.length && s[i] != ']') { sb.append(s[i]); i++ }
+                        if (i < s.length) i++
+                        below = sb.toString()
+                    }
+                    val above = group()
+                    val arrow = when (name) { "xleftarrow" -> "←"; "xleftrightarrow" -> "↔"; else -> "→" }
+                    if (below.isNullOrBlank()) "$arrow$above" else "$arrow$below,$above"
+                }
                 "overset", "underset", "stackrel" -> {
                     val a = group()
                     val b = group()
@@ -173,6 +189,29 @@ internal object TexUnicode {
                 return c.toString()
             }
             return ""
+        }
+
+        /** 读取 {…} 组原始文本（保留 ^ _ { } 与 \命令；供 \ce 二次转换） */
+        private fun rawGroup(): String {
+            if (i >= s.length || s[i] != '{') {
+                if (i < s.length) { val c = s[i]; i++; return c.toString() }
+                return ""
+            }
+            i++
+            val sb = StringBuilder()
+            var depth = 0
+            while (i < s.length) {
+                val c = s[i]
+                when (c) {
+                    '{' -> { depth++; sb.append(c); i++ }
+                    '}' -> {
+                        if (depth == 0) { i++; return sb.toString() }
+                        depth--; sb.append(c); i++
+                    }
+                    else -> { sb.append(c); i++ }
+                }
+            }
+            return sb.toString()
         }
 
         /** 上/下标：优先 Unicode 映射；无法映射时降级 ^(…) / _(…) */

@@ -47,6 +47,9 @@ internal sealed class TexNode {
 
     /** 上下叠标记（\\overset / \\underset / \\stackrel；M5.7）：小字叠在基体上 / 下 */
     data class Stacked(val base: TexNode, val top: TexNode? = null, val bottom: TexNode? = null) : TexNode()
+
+    /** 显式尺寸定界符（\\big / \\Big / \\bigg / \\Bigg；M5.8）：heightEm = 目标总高（1.2 / 1.8 / 2.4 / 3.0 em） */
+    data class SizedDelim(val text: String, val heightEm: Float) : TexNode()
 }
 
 // —— 解析器 ——
@@ -349,9 +352,11 @@ internal object TexParser {
                     readBraceName()
                     return null
                 }
-                // 定界符尺寸修饰（\big( 等）：忽略修饰，括号本体照常渲染
-                "big", "Big", "bigg", "Bigg", "bigm",
-                "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr" -> return null
+                // 定界符尺寸修饰（\big( 等；M5.8）：升级为显式尺寸定界符（TeX 规范档位 1.2 / 1.8 / 2.4 / 3.0 em）
+                "big", "bigl", "bigr", "bigm" -> return sizedDelim(1.2f)
+                "Big", "Bigl", "Bigr" -> return sizedDelim(1.8f)
+                "bigg", "biggl", "biggr" -> return sizedDelim(2.4f)
+                "Bigg", "Biggl", "Biggr" -> return sizedDelim(3.0f)
                 // 方框 / 上下叠标记 / 花括号标注（M5.7）
                 "boxed" -> return TexNode.Boxed(parseArg())
                 "overset" -> {
@@ -367,6 +372,15 @@ internal object TexParser {
                     return TexNode.Stacked(parseArg(), top = top)
                 }
                 "underbrace", "overbrace" -> return parseArg()
+                // mhchem（\ce / \pu；M5.8）：化学式简化支持——元素 / 括号后的数字转下标、-> / <- / <=> 转箭头
+                "ce", "pu" -> {
+                    val raw = readRawGroupText() ?: return null
+                    return Parser(tokenize(ceToTex(raw))).parseTop()
+                }
+                // 长箭头（\xrightarrow[下]{上} 等；M5.8）：上 / 下标注以小字叠放
+                "xrightarrow" -> return xArrow("→")
+                "xleftarrow" -> return xArrow("←")
+                "xleftrightarrow" -> return xArrow("↔")
                 "begin" -> {
                     // 环境（M5.6）：cases / aligned / matrix 系；& 分列、\\ 分行
                     val env = readBraceName() ?: return TexNode.Group(emptyList())
@@ -447,11 +461,113 @@ internal object TexParser {
             }
         }
 
+        /** 读取 {…} 组原始文本（保留 ^ _ { } 与 \命令；供 \ce 等需要二次解析的场景） */
+        private fun readRawGroupText(): String? {
+            if (peek() !is Tok.LBrace) return null
+            next()
+            val sb = StringBuilder()
+            var depth = 0
+            while (true) {
+                val t = peek() ?: break
+                when (t) {
+                    is Tok.RBrace -> {
+                        next()
+                        if (depth == 0) break
+                        depth--
+                        sb.append('}')
+                    }
+                    is Tok.LBrace -> { next(); depth++; sb.append('{') }
+                    is Tok.Caret -> { next(); sb.append('^') }
+                    is Tok.Under -> { next(); sb.append('_') }
+                    is Tok.Ch -> { next(); sb.append(t.c) }
+                    is Tok.Cmd -> { next(); sb.append('\\').append(t.name) }
+                }
+            }
+            return sb.toString()
+        }
+
+        /** \big 系（M5.8）：读取紧随的定界符生成 [TexNode.SizedDelim]；非常规定界符时不消费、降级为空 */
+        private fun sizedDelim(heightEm: Float): TexNode {
+            val t = peek() ?: return TexNode.Group(emptyList())
+            val text = when (t) {
+                is Tok.Ch -> {
+                    if (t.c.isLetterOrDigit()) return TexNode.Group(emptyList())
+                    next()
+                    t.c.toString()
+                }
+                is Tok.Cmd -> {
+                    next()
+                    SYMBOLS[t.name]?.first ?: t.name
+                }
+                else -> return TexNode.Group(emptyList())
+            }
+            if (text.isEmpty()) return TexNode.Group(emptyList())
+            return TexNode.SizedDelim(text, heightEm)
+        }
+
+        /** \xrightarrow 系（M5.8）：可选 [下方标注] + {上方标注}，小字叠放 */
+        private fun xArrow(arrow: String): TexNode {
+            var below: TexNode? = null
+            val pt = peek()
+            if (pt is Tok.Ch && pt.c == '[') {
+                next()
+                val items = mutableListOf<TexNode>()
+                while (true) {
+                    val t = peek() ?: break
+                    if (t is Tok.Ch && t.c == ']') { next(); break }
+                    val atom = parseAtom() ?: continue
+                    items += atom
+                }
+                below = TexNode.Group(items)
+            }
+            val above = parseArg()
+            return TexNode.Stacked(TexNode.Sym(arrow, false), top = above, bottom = below)
+        }
+
         private fun delimOf(t: Tok?): String = when (t) {
             is Tok.Ch -> t.c.toString()
             is Tok.Cmd -> SYMBOLS[t.name]?.first ?: t.name
             else -> "."
         }
+    }
+
+    /** mhchem 文本 → TeX 子集（M5.8）：元素 / 括号闭符后的数字转下标；-> / <- / <=> / => 转箭头 */
+    internal fun ceToTex(raw: String): String {
+        val sb = StringBuilder()
+        var i = 0
+        while (i < raw.length) {
+            val c = raw[i]
+            when {
+                c == '-' && i + 1 < raw.length && raw[i + 1] == '>' -> {
+                    sb.append("\\to "); i += 2
+                }
+                c == '<' && i + 2 < raw.length && raw[i + 1] == '=' && raw[i + 2] == '>' -> {
+                    sb.append("\\Leftrightarrow "); i += 3
+                }
+                c == '<' && i + 1 < raw.length && raw[i + 1] == '-' -> {
+                    sb.append("\\gets "); i += 2
+                }
+                c == '=' && i + 1 < raw.length && raw[i + 1] == '>' -> {
+                    sb.append("\\Rightarrow "); i += 2
+                }
+                c.isDigit() -> {
+                    var j = i
+                    while (j < raw.length && raw[j].isDigit()) j++
+                    val digits = raw.substring(i, j)
+                    val prev = sb.lastOrNull()
+                    if (prev != null && (prev.isLetter() || prev == ')' || prev == ']')) {
+                        sb.append("_{").append(digits).append('}')
+                    } else {
+                        sb.append(digits)
+                    }
+                    i = j
+                }
+                else -> {
+                    sb.append(c); i++
+                }
+            }
+        }
+        return sb.toString()
     }
 
     private fun italicChar(c: Char): Boolean =
@@ -468,6 +584,7 @@ internal object TexParser {
         is TexNode.Accent -> toPlainText(n.body)
         is TexNode.Boxed -> toPlainText(n.body)
         is TexNode.Stacked -> toPlainText(n.base)
+        is TexNode.SizedDelim -> n.text
         else -> ""
     }
 }
@@ -508,6 +625,7 @@ internal object TexLayout {
         is TexNode.Accent -> measureAccent(node, ctx, scale)
         is TexNode.Boxed -> measureBoxed(node, ctx, scale)
         is TexNode.Stacked -> measureStacked(node, ctx, scale)
+        is TexNode.SizedDelim -> measureSizedDelim(node, ctx, scale)
         is TexNode.Sp -> TexBox(node.em * ctx.px(scale), 0f, 0f) { _, _, _ -> }
     }
 
@@ -591,7 +709,7 @@ internal object TexLayout {
         return TexBox(width, ascent, descent) { scope, x, baseline ->
             // √ 路径（几何折线）：从左上勾到右下
             val rTop = baseline - topY
-            val rBot = baseline + body.descent * 0.15f
+            val rBot = baseline + body.descent * 0.92f
             val rh = rBot - rTop
             val rx = x + indexW
             val path = Path().apply {
@@ -633,6 +751,26 @@ internal object TexLayout {
         }
     }
 
+    /** 显式尺寸定界符布局（M5.8）：按目标总高（em）缩放；竖直中心与周边文字一致 */
+    private fun measureSizedDelim(n: TexNode.SizedDelim, ctx: TexContext, scale: Float): TexBox {
+        if (n.text.isEmpty()) return TexBox(0f, 0f, 0f) { _, _, _ -> }
+        val em = ctx.px(scale)
+        val m1 = layout(n.text, ctx, scale, false)
+        val natural = m1.size.height.toFloat().coerceAtLeast(1f)
+        val target = em * n.heightEm
+        val escale = scale * (target / natural).coerceIn(1f, 6f)
+        val l = layout(n.text, ctx, escale, false)
+        val w = l.size.width.toFloat()
+        val h = l.size.height.toFloat()
+        val centerUp = m1.firstBaseline - m1.size.height / 2f // 与普通字号文本一致的视觉中心
+        val top = -centerUp - h / 2f
+        val ascent = (centerUp + h / 2f).coerceAtLeast(0f)
+        val descent = (h / 2f - centerUp).coerceAtLeast(0f)
+        return TexBox(w, ascent, descent) { scope, x, baseline ->
+            scope.drawText(l, topLeft = Offset(x, baseline + top))
+        }
+    }
+
     private fun measureBigOp(n: TexNode.BigOp, ctx: TexContext, scale: Float): TexBox {
         val op = measure(TexNode.Sym(n.sym, false), ctx, scale * 1.55f)
         val subScale = scale * 0.7f
@@ -652,7 +790,7 @@ internal object TexLayout {
     private fun measureFence(n: TexNode.Fence, ctx: TexContext, scale: Float): TexBox {
         val body = measure(n.body, ctx, scale)
         val basePx = ctx.px(scale)
-        val need = body.height + basePx * 0.1f
+        val need = body.height + basePx * 0.4f
 
         // "\left." / "\right."（M5.7）："." 表示无定界符——不测量、不绘制
         val openVisible = n.open != "." && n.open.isNotEmpty()
@@ -661,36 +799,39 @@ internal object TexLayout {
         val openAt1 = if (openVisible) {
             layout(n.open, ctx, scale, false).size.height.toFloat().coerceAtLeast(1f)
         } else 1f
-        val escale = scale * (need / openAt1).coerceIn(1f, 2.4f)
+        val escale = scale * (need / openAt1).coerceIn(1f, 3.6f)
         val open = if (openVisible) layout(n.open, ctx, escale, false) else null
         val close = if (closeVisible) layout(n.close, ctx, escale, false) else null
         val ow = open?.size?.width?.toFloat() ?: 0f
         val cw = close?.size?.width?.toFloat() ?: 0f
-        val oa = open?.firstBaseline ?: 0f
         val oh = open?.size?.height?.toFloat() ?: 0f
-        val ca = close?.firstBaseline ?: 0f
         val ch = close?.size?.height?.toFloat() ?: 0f
 
-        // 括号与内容垂直中心对齐
-        val bodyCenter = (body.ascent - body.descent) / 2f
-        val oShift = bodyCenter - (oa - oh / 2f)
-        val cShift = bodyCenter - (ca - ch / 2f)
+        // 括号竖直中心与内容包围盒中心对齐（M5.8 修复：旧版位移符号取反，括号整体错位到内容上方）。
+        // 推导（基线为原点、向上为正）：目标中心的屏幕坐标 = baseline - bodyCenter；
+        // 绘制 top = baseline + topOffset，令括号中心 top + h/2 = baseline - bodyCenter
+        // → topOffset = -bodyCenter - h/2。
+        // 视觉重心修正（0.1em）：字母形体的实际墨迹重心略低于度量盒中心（升部 / 降部不对称），
+        // 经验性下移使括号上下覆盖更均衡（M5.8）。
+        val bodyCenter = (body.ascent - body.descent) / 2f - basePx * 0.1f
+        val topOffset = -bodyCenter - oh / 2f
+        val closeTop = -bodyCenter - ch / 2f
 
         val ascent = maxOf(
             body.ascent,
-            if (open != null) oa - oShift else 0f,
-            if (close != null) ca - cShift else 0f,
+            if (open != null) (oh / 2f + bodyCenter).coerceAtLeast(0f) else 0f,
+            if (close != null) (ch / 2f + bodyCenter).coerceAtLeast(0f) else 0f,
         )
         val descent = maxOf(
             body.descent,
-            if (open != null) (oh - oa) + oShift else 0f,
-            if (close != null) (ch - ca) + cShift else 0f,
+            if (open != null) (oh / 2f - bodyCenter).coerceAtLeast(0f) else 0f,
+            if (close != null) (ch / 2f - bodyCenter).coerceAtLeast(0f) else 0f,
         )
         val width = ow + body.width + cw
         return TexBox(width, ascent, descent) { scope, x, baseline ->
-            open?.let { scope.drawText(it, topLeft = Offset(x, baseline + oShift - oa)) }
+            open?.let { scope.drawText(it, topLeft = Offset(x, baseline + topOffset)) }
             body.drawAt(scope, x + ow, baseline)
-            close?.let { scope.drawText(it, topLeft = Offset(x + ow + body.width, baseline + cShift - ca)) }
+            close?.let { scope.drawText(it, topLeft = Offset(x + ow + body.width, baseline + closeTop)) }
         }
     }
 
@@ -722,7 +863,7 @@ internal object TexLayout {
         var close: TextLayoutResult? = null
         if (fence != null && totalH > 0f) {
             val natural = layout(fence.first, ctx, scale, false).size.height.toFloat().coerceAtLeast(1f)
-            val escale = scale * ((totalH * 0.96f) / natural).coerceIn(0.7f, 2.8f)
+            val escale = scale * ((totalH * 1.04f) / natural).coerceIn(0.85f, 3.6f)
             open = layout(fence.first, ctx, escale, false)
             if (fence.second.isNotEmpty()) close = layout(fence.second, ctx, escale, false)
         }
