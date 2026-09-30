@@ -9,7 +9,7 @@ package com.ink.chat.ui.markdown
 object MdParser {
 
     fun parse(content: String): List<MdBlock> {
-        val lines = content.split('\n')
+        val lines = content.split('\n').toMutableList()
         val blocks = mutableListOf<MdBlock>()
         var i = 0
         while (i < lines.size) {
@@ -63,8 +63,11 @@ object MdParser {
                             i++
                         }
                         if (i < lines.size) {
-                            sb.append(lines[i].substringBefore("\\]"))
-                            i++
+                            val cl = lines[i]
+                            sb.append(cl.substringBefore("\\]"))
+                            val after = cl.substringAfter("\\]")
+                            // M5.8：\] 行尾随内容不丢弃——回填继续解析
+                            if (after.isNotBlank()) lines[i] = after else i++
                         }
                         val tex = sb.toString().trim()
                         if (tex.isNotEmpty()) blocks += MdBlock.MathBlock(tex)
@@ -284,12 +287,28 @@ object MdParser {
     private fun isTableSeparator(line: String): Boolean {
         val t = line.trim()
         if (t.isEmpty()) return false
+        if (!t.contains('|')) return false // M5.8：必须含 |（避免「段落含 | + --- 分割线」被误判为表格）
         if (!t.any { it == '-' }) return false
         return t.all { it == '-' || it == ':' || it == '|' || it.isWhitespace() }
     }
 
-    private fun splitTableRow(line: String): List<String> =
-        line.trim().removeSurrounding("|").split('|').map { it.trim() }
+    /** 表格行切分（M5.8）：支持 \| 转义（不切分；转义交由行内解析还原） */
+    private fun splitTableRow(line: String): List<String> {
+        val t0 = line.trim()
+        var s = if (t0.startsWith("|")) t0.substring(1) else t0
+        if (s.endsWith("|") && !s.endsWith("\\|")) s = s.dropLast(1)
+        val cells = mutableListOf<String>()
+        val cur = StringBuilder()
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '\\' && i + 1 < s.length && s[i + 1] == '|') { cur.append("\\|"); i += 2; continue }
+            if (c == '|') { cells += cur.toString().trim(); cur.setLength(0); i++; continue }
+            cur.append(c); i++
+        }
+        cells += cur.toString().trim()
+        return cells
+    }
 
     private fun bulletBody(line: String): String? {
         val t = line.trim()

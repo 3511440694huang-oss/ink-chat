@@ -296,9 +296,9 @@ private fun TableView(b: MdBlock.Table) {
     }
 }
 
-/** 表格 → 等宽预排版文本（CJK 记 2 宽度） */
-private fun formatTable(t: MdBlock.Table): String {
-    val rows = listOf(t.header) + t.rows
+/** 表格 → 等宽预排版文本（CJK 记 2 宽度；单元格内公式 → Unicode 近似，M5.8） */
+internal fun formatTable(t: MdBlock.Table): String {
+    val rows = (listOf(t.header) + t.rows).map { r -> r.map { cell -> cellToDisplayText(cell) } }
     val cols = rows.maxOfOrNull { it.size } ?: 0
     if (cols == 0) return ""
     val widths = IntArray(cols)
@@ -310,20 +310,36 @@ private fun formatTable(t: MdBlock.Table): String {
         cell + " ".repeat((widths[i] - cellWidth(cell)).coerceAtLeast(0))
     }
     val sb = StringBuilder()
-    sb.append(fmt(t.header)).append('\n')
+    sb.append(fmt(rows[0])).append('\n')
     sb.append(widths.joinToString("-+-") { "-".repeat(it) }).append('\n')
-    t.rows.forEach { sb.append(fmt(it)).append('\n') }
+    rows.drop(1).forEach { sb.append(fmt(it)).append('\n') }
     return sb.toString().trimEnd('\n')
 }
 
-private fun cellWidth(s: String): Int {
+/** 单元格显示文本（M5.8）：行内公式 → Unicode 近似；粗体 / 链接等标记在等宽文本中丢弃 */
+internal fun cellToDisplayText(cell: String): String =
+    MdParser.parseInline(cell).joinToString("") { s ->
+        when (s) {
+            is MdInline.Text -> s.text
+            is MdInline.Code -> s.text
+            is MdInline.Link -> s.text
+            is MdInline.Math -> TexUnicode.toUnicode(s.tex)
+        }
+    }
+
+internal fun cellWidth(s: String): Int {
     var w = 0
     for (ch in s) {
         val code = ch.code
-        w += if (code > 0x2E7F && code != 0x3000 && (code < 0xFF00 || code > 0xFF60)) 2
-        else if (code in 0x1100..0x115F) 2
-        else if (code in 0xAC00..0xD7A3) 2
-        else 1
+        w += when {
+            code in 0x0300..0x036F -> 0 // 组合变音符（零宽）
+            code in 0x20D0..0x20FF -> 0 // 组合符号
+            code in 0xFE00..0xFE0F -> 0 // 变体选择符
+            code > 0x2E7F && code != 0x3000 && (code < 0xFF00 || code > 0xFF60) -> 2
+            code in 0x1100..0x115F -> 2
+            code in 0xAC00..0xD7A3 -> 2
+            else -> 1
+        }
     }
     return w
 }
