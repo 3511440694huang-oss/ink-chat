@@ -168,8 +168,6 @@ class SettingsViewModel(
                 }
                 FontManager.ImportResult.Unsupported ->
                     _notice.value = "！不支持的文件格式（仅 ttf / otf / ttc）。"
-                FontManager.ImportResult.TooBig ->
-                    _notice.value = "！字体文件超过 8MB 上限。"
                 FontManager.ImportResult.Failed ->
                     _notice.value = "！字体导入失败，请重试。"
             }

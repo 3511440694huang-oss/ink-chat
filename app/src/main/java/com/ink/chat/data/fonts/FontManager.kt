@@ -6,12 +6,12 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.File
 
 /**
- * 自定义字体管理（M5.7）。
+ * 自定义字体管理（M5.7；M5.8 流式导入）。
  * 导入：SAF URI → filesDir/fonts/<安全文件名>；校验 = 扩展名白名单（ttf / otf / ttc）+ 文件头魔数；
+ * M5.8：解除 8MB 大小上限——改为流式复制（不整包读入内存），先写 *.part 再原子改名；
  * 应用：设置页选择 fontId（[SYSTEM] 或文件名），InkTheme 从文件构建 FontFamily 全局生效。
  */
 class FontManager(private val context: Context) {
@@ -21,7 +21,6 @@ class FontManager(private val context: Context) {
 
         /** 非字体文件（扩展名或文件头校验不通过） */
         object Unsupported : ImportResult()
-        object TooBig : ImportResult()
         object Failed : ImportResult()
     }
 
@@ -31,8 +30,8 @@ class FontManager(private val context: Context) {
         /** 系统默认字体（不加载自定义字体） */
         const val SYSTEM = "system"
 
-        /** 单字体文件上限 8MB（中文字体常见 3–6MB） */
-        const val MAX_BYTES = 8 * 1024 * 1024
+        /** 流式复制缓冲区（M5.8） */
+        private const val COPY_BUF = 256 * 1024
 
         private val FONT_EXT = setOf("ttf", "otf", "ttc")
 
@@ -63,18 +62,27 @@ class FontManager(private val context: Context) {
         return f.isFile && f.delete()
     }
 
-    /** 导入字体（SAF 选中文件 → 校验 → 复制到 fonts/） */
+    /** 导入字体（SAF 选中文件 → 校验 → 流式复制到 fonts/；无大小上限） */
     suspend fun import(resolver: ContentResolver, uri: Uri): ImportResult = withContext(Dispatchers.IO) {
         try {
             val rawName = queryName(resolver, uri)
             val ext = rawName.substringAfterLast('.', "").lowercase()
             if (ext !in FONT_EXT) return@withContext ImportResult.Unsupported
-            val bytes = readLimited(resolver, uri) ?: return@withContext ImportResult.Failed
-            if (bytes.isEmpty()) return@withContext ImportResult.Failed
-            if (bytes.size > MAX_BYTES) return@withContext ImportResult.TooBig
-            if (!looksFont(bytes)) return@withContext ImportResult.Unsupported
+            val head = readHead(resolver, uri) ?: return@withContext ImportResult.Failed
+            if (!looksFont(head)) return@withContext ImportResult.Unsupported
             val name = safeName(rawName, ext)
-            File(dir, name).writeBytes(bytes)
+            val target = File(dir, name)
+            val part = File(dir, "$name.part")
+            part.delete()
+            if (!copyTo(resolver, uri, part)) {
+                part.delete()
+                return@withContext ImportResult.Failed
+            }
+            target.delete()
+            if (!part.renameTo(target)) {
+                part.delete()
+                return@withContext ImportResult.Failed
+            }
             ImportResult.Ok(name)
         } catch (t: Throwable) {
             ImportResult.Failed
@@ -91,22 +99,38 @@ class FontManager(private val context: Context) {
         return sig == "true" || sig == "ttcf" || sig == "OTTO"
     }
 
-    /** 读取至多 MAX_BYTES + 1 字节（多读 1 字节用于判断是否超限） */
-    private fun readLimited(resolver: ContentResolver, uri: Uri): ByteArray? {
+    /** 读取文件头（至多 8 字节，用于魔数校验；不整包读入内存） */
+    private fun readHead(resolver: ContentResolver, uri: Uri): ByteArray? {
         val input = resolver.openInputStream(uri) ?: return null
         input.use {
-            val limit = MAX_BYTES + 1
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(64 * 1024)
-            var total = 0
-            while (total < limit) {
-                val n = it.read(buf, 0, minOf(buf.size, limit - total))
-                if (n <= 0) break
-                out.write(buf, 0, n)
-                total += n
+            val buf = ByteArray(8)
+            var n = 0
+            while (n < buf.size) {
+                val r = it.read(buf, n, buf.size - n)
+                if (r <= 0) break
+                n += r
             }
-            return out.toByteArray()
+            return buf.copyOf(n)
         }
+    }
+
+    /** 流式复制到目标文件（M5.8）；成功返回 true */
+    private fun copyTo(resolver: ContentResolver, uri: Uri, out: File): Boolean = try {
+        val input = resolver.openInputStream(uri) ?: return false
+        input.use { ins ->
+            out.outputStream().use { os ->
+                val buf = ByteArray(COPY_BUF)
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    os.write(buf, 0, n)
+                }
+                os.flush()
+            }
+        }
+        out.length() > 0
+    } catch (t: Throwable) {
+        false
     }
 
     /** 安全文件名：非法字符替换为下划线，空则回退 "font.<ext>" */
