@@ -23,6 +23,7 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.BufferedReader
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
@@ -44,6 +45,9 @@ class DeepSeekApi(
 
         /** 流式批量提交阈值（墨水屏：按段刷新，§4.5） */
         private const val STREAM_BATCH_CHARS = 200
+
+        /** 流式空闲超时（秒，M5.9）：两次数据到达间隔上限；旧行为 readTimeout(0) 会无限等待 */
+        private const val STREAM_IDLE_TIMEOUT_SECONDS = 90L
 
         /** 联网来源随正文附加上限（M5.7：引用块版式；去重后取前 N 条） */
         private const val MAX_SOURCES = 5
@@ -115,8 +119,11 @@ class DeepSeekApi(
             if (!coroutineContext.isActive) {
                 throw ChatCanceledException(raw.content, raw.reasoning, raw.thinkMs)
             }
+            // M5.9：已有半截内容不重试（避免丢弃已收内容并从头重复生成）；超时类错误最多重试 1 次
+            val hasContent = raw.content.isNotEmpty() || raw.reasoning.isNotEmpty()
+            val isTimeout = raw.ioError is SocketTimeoutException
             val plan = RetryPolicy.plan(attempt, raw.code, raw.retryAfterMs)
-            if (plan.shouldRetry) {
+            if (RetryPolicy.shouldRetry(plan, hasContent, isTimeout, attempt)) {
                 delay(plan.delayMs)
                 continue
             }
@@ -151,8 +158,11 @@ class DeepSeekApi(
             if (!coroutineContext.isActive) {
                 throw ChatCanceledException(raw.content, raw.reasoning, raw.thinkMs)
             }
+            // M5.9：同 chat 路径——半截不重试；超时最多重试 1 次
+            val hasContent = raw.content.isNotEmpty() || raw.reasoning.isNotEmpty()
+            val isTimeout = raw.ioError is SocketTimeoutException
             val plan = RetryPolicy.plan(attempt, raw.code, raw.retryAfterMs)
-            if (plan.shouldRetry) {
+            if (RetryPolicy.shouldRetry(plan, hasContent, isTimeout, attempt)) {
                 delay(plan.delayMs)
                 continue
             }
@@ -306,9 +316,10 @@ class DeepSeekApi(
                 .header("Authorization", "Bearer $apiKey")
                 .post(multipart)
                 .build()
-            // 大文件上传放宽写超时（≤64MiB，A.5）
+            // 大文件上传放宽写超时（≤64MiB，A.5）；上传可能超过基座 callTimeout → 清零
             val client = okHttpClient.newBuilder()
                 .writeTimeout(5, TimeUnit.MINUTES)
+                .callTimeout(0, TimeUnit.MILLISECONDS)
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext null
@@ -357,9 +368,14 @@ class DeepSeekApi(
             .post(body.toString().toRequestBody(JSON))
             .build()
 
-        // 流式场景禁用读取超时（§4.5）
+        // M5.9：流式 = 90s 空闲超时（两次数据到达间隔上限），链路假死时主动断开并按策略重试；
+        // 旧行为 readTimeout(0) 会无限等待 → 表现为「AI 无响应」。
+        // 流式总时长可能很长：显式清零 callTimeout（避免继承基座 240s 掐断长回答）。
         val client = if (stream) {
-            okHttpClient.newBuilder().readTimeout(0, TimeUnit.MILLISECONDS).build()
+            okHttpClient.newBuilder()
+                .readTimeout(STREAM_IDLE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .callTimeout(0, TimeUnit.MILLISECONDS)
+                .build()
         } else {
             okHttpClient
         }

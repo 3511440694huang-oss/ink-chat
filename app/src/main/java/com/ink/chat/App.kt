@@ -3,6 +3,7 @@ package com.ink.chat
 import android.app.Application
 import com.ink.chat.data.backup.BackupManager
 import com.ink.chat.di.appModule
+import com.ink.chat.util.CrashLogger
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.context.startKoin
 
@@ -14,6 +15,8 @@ import org.koin.core.context.startKoin
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
+        // 崩溃留痕：必须在 Koin / Room 之前装好，否则启动期异常拿不到堆栈（M6.1）
+        CrashLogger.install(this)
         // 待恢复收尾必须在任何 Room 使用之前执行（幂等；无暂存时直接返回）
         BackupManager.applyPendingRestore(this)
         startKoin {

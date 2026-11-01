@@ -3,6 +3,7 @@ package com.ink.chat.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -33,6 +34,9 @@ import com.ink.chat.domain.model.Message
 import com.ink.chat.domain.model.MessageRole
 import com.ink.chat.domain.model.MessageStatus
 import com.ink.chat.ui.markdown.InkMarkdown
+import com.ink.chat.ui.plot.FunctionFinder
+import com.ink.chat.ui.plot.FunctionPlotDialog
+import com.ink.chat.ui.study.StudyCardActions
 import com.ink.chat.ui.theme.Ink
 import com.ink.chat.ui.theme.InkType
 import com.ink.chat.ui.theme.LocalInkFontFamily
@@ -61,17 +65,34 @@ fun InkMessageBlock(
     onDelete: () -> Unit = {},
     onRegenerate: () -> Unit = {},
     onRetry: () -> Unit = {},
+    /** 学习模式：题卡交互（null = 纯 Markdown，不做题卡识别；M6.0） */
+    studyActions: StudyCardActions? = null,
+    /** 选择复制模式（M6.1）：开启后正文可长按拖选，配合系统复制菜单 */
+    selectionMode: Boolean = false,
+    onToggleSelection: () -> Unit = {},
 ) {
+    // 函数图像（M6.1）：消息里出现 f(x)=… / y=… 时，操作条给出「图像」入口
+    var plotOf by remember { mutableStateOf<FunctionFinder.Found?>(null) }
+    var showPlotPicker by remember { mutableStateOf(false) }
     val isLastAssistant = message.role == MessageRole.ASSISTANT && message.id == lastAssistantId
     Column(
         Modifier
             .fillMaxWidth()
-            .inkClickable(onClickBlock)
+            // 选择复制时不拦截点击，否则长按拖选会被父级手势吃掉
+            .inkClickable(enabled = !selectionMode, onClick = onClickBlock)
             .padding(vertical = 12.dp)
     ) {
-        when (message.role) {
-            MessageRole.USER -> UserContent(message)
-            MessageRole.ASSISTANT -> AssistantContent(message, modelName, isLastAssistant, busy, onRetry)
+        val body: @Composable () -> Unit = {
+            when (message.role) {
+                MessageRole.USER -> UserContent(message)
+                MessageRole.ASSISTANT ->
+                    AssistantContent(message, modelName, isLastAssistant, busy, onRetry, studyActions)
+            }
+        }
+        if (selectionMode) {
+            SelectionContainer { body() }
+        } else {
+            body()
         }
         if (selected) {
             Spacer(Modifier.height(Ink.PadTight))
@@ -81,8 +102,36 @@ fun InkMessageBlock(
                 onCopy = onCopy,
                 onRegenerate = onRegenerate,
                 onDelete = onDelete,
+                selectionMode = selectionMode,
+                onToggleSelection = onToggleSelection,
+                hasPlot = message.role == MessageRole.ASSISTANT &&
+                    FunctionFinder.find(message.content).isNotEmpty(),
+                onPlot = { showPlotPicker = true },
             )
         }
+    }
+
+    // —— 函数图像弹窗（M6.1）——
+    if (showPlotPicker) {
+        val found = FunctionFinder.find(message.content)
+        if (found.size == 1) {
+            plotOf = found.first()
+            showPlotPicker = false
+        } else {
+            InkSelectDialog(
+                title = "画哪个函数？",
+                options = found.map { it.label },
+                selectedIndex = -1,
+                onSelect = { idx ->
+                    plotOf = found.getOrNull(idx)
+                    showPlotPicker = false
+                },
+                onDismiss = { showPlotPicker = false },
+            )
+        }
+    }
+    plotOf?.let { f ->
+        FunctionPlotDialog(label = f.label, tex = f.tex, onDismiss = { plotOf = null })
     }
 }
 
@@ -178,6 +227,7 @@ private fun AssistantContent(
     isLastAssistant: Boolean,
     busy: Boolean,
     onRetry: () -> Unit,
+    studyActions: StudyCardActions? = null,
 ) {
     Column(Modifier.fillMaxWidth()) {
         Text(metaLine(message, modelName), fontSize = InkType.Caption, color = Ink.InkMid)
@@ -197,7 +247,7 @@ private fun AssistantContent(
 
             message.status == MessageStatus.FAILED -> {
                 if (message.content.isNotEmpty()) {
-                    InkMarkdown(message.content, color = Ink.Ink)
+                    InkMarkdown(message.content, color = Ink.Ink, studyActions = studyActions)
                     Spacer(Modifier.height(6.dp))
                 }
                 Text(
@@ -211,7 +261,7 @@ private fun AssistantContent(
 
             message.status == MessageStatus.CANCELED -> {
                 if (message.content.isNotEmpty()) {
-                    InkMarkdown(message.content, color = Ink.Ink)
+                    InkMarkdown(message.content, color = Ink.Ink, studyActions = studyActions)
                     Spacer(Modifier.height(6.dp))
                 }
                 Text("已中止。可继续编辑或重新发送。", fontSize = InkType.Alt, color = Ink.InkMid)
@@ -219,7 +269,7 @@ private fun AssistantContent(
             }
 
             else -> {
-                InkMarkdown(message.content, color = Ink.Ink)
+                InkMarkdown(message.content, color = Ink.Ink, studyActions = studyActions)
             }
         }
     }
@@ -337,6 +387,10 @@ private fun ActionBar(
     onCopy: () -> Unit,
     onRegenerate: () -> Unit,
     onDelete: () -> Unit,
+    selectionMode: Boolean = false,
+    onToggleSelection: () -> Unit = {},
+    hasPlot: Boolean = false,
+    onPlot: () -> Unit = {},
 ) {
     Row(
         Modifier
@@ -344,7 +398,13 @@ private fun ActionBar(
             .border(Ink.StrongLine, Ink.Ink),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        ActionText(if (selectionMode) "完成" else "选择", enabled = true) { onToggleSelection() }
+        ActionDivider()
         ActionText("复制", enabled = true) { onCopy() }
+        if (hasPlot) {
+            ActionDivider()
+            ActionText("图像", enabled = true) { onPlot() }
+        }
         if (showRegenerate) {
             ActionDivider()
             ActionText("重新生成", enabled = !busy) { onRegenerate() }

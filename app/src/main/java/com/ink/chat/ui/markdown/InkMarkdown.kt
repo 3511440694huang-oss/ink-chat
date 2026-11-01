@@ -42,6 +42,9 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ink.chat.ui.components.inkClickable
+import com.ink.chat.ui.plot.FunctionExpr
+import com.ink.chat.ui.plot.FunctionPlotDialog
+import com.ink.chat.ui.study.StudyCardParser
 import com.ink.chat.ui.theme.Ink
 import com.ink.chat.ui.theme.InkType
 import com.ink.chat.ui.theme.LocalInkFontFamily
@@ -56,11 +59,19 @@ import kotlinx.coroutines.delay
  */
 private const val MAX_MD_CHARS = 40000
 
+/**
+ * Markdown 正文渲染入口。
+ *
+ * M6.0：新增 [studyActions]。传入非 null 时先做「学习卡片」识别——
+ * 模型按学堂协议输出的题目会渲染成题卡（题干 / 选项 / 解析 / 收录错题本），
+ * 其余文本仍按普通 Markdown 渲染；不传则完全走旧行为（思考链、历史消息等保持原样）。
+ */
 @Composable
 fun InkMarkdown(
     text: String,
     modifier: Modifier = Modifier,
     color: Color = Ink.Ink,
+    studyActions: com.ink.chat.ui.study.StudyCardActions? = null,
 ) {
     if (text.length > MAX_MD_CHARS) {
         Text(
@@ -72,6 +83,40 @@ fun InkMarkdown(
         )
         return
     }
+    val segments = remember(text, studyActions != null) {
+        if (studyActions == null) {
+            listOf(StudyCardParser.Segment.Prose(text))
+        } else {
+            StudyCardParser.segments(text).ifEmpty { listOf(StudyCardParser.Segment.Prose(text)) }
+        }
+    }
+    if (segments.none { it is StudyCardParser.Segment.Card }) {
+        MarkdownBody(text, modifier, color)
+        return
+    }
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        segments.forEach { seg ->
+            when (seg) {
+                is StudyCardParser.Segment.Prose ->
+                    if (seg.markdown.isNotBlank()) MarkdownBody(seg.markdown, Modifier.fillMaxWidth(), color)
+                is StudyCardParser.Segment.Card ->
+                    com.ink.chat.ui.study.StudyCardView(
+                        card = seg.card,
+                        actions = studyActions!!,
+                        color = color,
+                    )
+            }
+        }
+    }
+}
+
+/** 纯 Markdown 块级渲染（不含题卡识别；题卡内部用它渲染题干 / 解析，避免递归） */
+@Composable
+internal fun MarkdownBody(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = Ink.Ink,
+) {
     val blocks = remember(text) { MdParser.parse(text) }
     Row(modifier.fillMaxWidth()) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -89,6 +134,20 @@ fun InkMarkdown(
             }
         }
     }
+}
+
+/** 单行富文本（行内公式 / 粗体 / 代码），供题卡选项、词汇行等轻量场景复用 */
+@Composable
+internal fun InlineRichText(
+    text: String,
+    style: TextStyle,
+    modifier: Modifier = Modifier,
+) {
+    InlineText(
+        spans = remember(text) { MdParser.parseInline(text) },
+        style = style,
+        modifier = modifier,
+    )
 }
 
 // —— 块级渲染 ——
@@ -275,6 +334,10 @@ private fun CodeCopyButton(code: String) {
 @Composable
 private fun TableView(b: MdBlock.Table) {
     val text = remember(b) { formatTable(b) }
+    // M5.9：公式域字符（上下标 / 数学符号等）改用数学字体链渲染（系统 Monospace 链缺字形 → 空方框）
+    val annotated = remember(text) {
+        AnnotatedString.Builder().apply { appendWithMathFonts(text, SpanStyle()) }.toAnnotatedString()
+    }
     Box(
         Modifier
             .fillMaxWidth()
@@ -286,7 +349,7 @@ private fun TableView(b: MdBlock.Table) {
                 .padding(10.dp)
         ) {
             Text(
-                text = text,
+                text = annotated,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 13.sp,
                 lineHeight = inkLh(20f),
@@ -352,28 +415,52 @@ private fun MathBlockView(b: MdBlock.MathBlock, color: Color) {
         TexRender.measure(b.tex, 19f, measurer, color, density)
     }
     if (box == null) {
-        // 解析失败：原文降级（不崩溃）
+        // 解析失败：退到 Unicode 近似（M6.0——旧版直接吐 TeX 原文，屏幕上一片 \frac）
         Text(
-            text = b.tex,
-            fontFamily = FontFamily.Monospace,
+            text = remember(b.tex) { TexUnicode.toUnicode(b.tex) },
+            fontFamily = MathFontFamily,
             fontSize = InkType.Alt,
+            lineHeight = inkLh(26f),
             color = Ink.InkMid,
         )
         return
     }
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-        Box(Modifier.horizontalScroll(rememberScrollState())) {
-            Canvas(
-                Modifier
-                    .padding(vertical = 6.dp)
-                    .size(
-                        width = with(density) { box.width.toDp() },
-                        height = with(density) { box.height.toDp() },
-                    )
-            ) {
-                drawTexBox(box)
+    // 能不能画成 y=f(x)：能的话在公式下方给一个「图像」按钮（M6.1）
+    val plottable = remember(b.tex) { FunctionExpr.looksPlottable(b.tex) }
+    var showPlot by remember(b.tex) { mutableStateOf(false) }
+
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            Box(Modifier.horizontalScroll(rememberScrollState())) {
+                Canvas(
+                    Modifier
+                        .padding(vertical = 6.dp)
+                        .size(
+                            width = with(density) { box.width.toDp() },
+                            height = with(density) { box.height.toDp() },
+                        )
+                ) {
+                    drawTexBox(box)
+                }
             }
         }
+        if (plottable) {
+            Box(
+                Modifier
+                    .height(40.dp)
+                    .border(Ink.Hairline, Ink.Line)
+                    .inkClickable { showPlot = true }
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("▣ 看图像", fontSize = InkType.Caption, color = Ink.Ink)
+            }
+        }
+    }
+
+    if (showPlot) {
+        val label = if (b.tex.contains('=')) b.tex.trim() else "y = " + b.tex.trim()
+        FunctionPlotDialog(label = label, tex = b.tex, onDismiss = { showPlot = false })
     }
 }
 
@@ -401,7 +488,8 @@ private fun InlineText(
                     if (s.bold) st = st.copy(fontWeight = FontWeight.SemiBold)
                     if (s.italic) st = st.copy(fontStyle = FontStyle.Italic)
                     if (s.strike) st = st.copy(textDecoration = TextDecoration.LineThrough)
-                    sb.withStyle(st) { append(s.text) }
+                    // M5.9：公式域字符（上下标 / 数学符号等）换用数学字体渲染（防空方框）
+                    sb.appendWithMathFonts(s.text, st)
                 }
                 is MdInline.Code -> {
                     sb.withStyle(
@@ -419,7 +507,8 @@ private fun InlineText(
                     ) { append(s.text) }
                 }
                 is MdInline.Math -> {
-                    sb.withStyle(SpanStyle(fontFamily = FontFamily.Serif)) {
+                    // M5.9：数学字体链（原 Serif 链缺上下标 / 组合字形 → 空方框）
+                    sb.withStyle(SpanStyle(fontFamily = MathFontFamily)) {
                         append(TexUnicode.toUnicode(s.tex))
                     }
                 }

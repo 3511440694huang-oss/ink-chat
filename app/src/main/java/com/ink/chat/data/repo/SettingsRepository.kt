@@ -150,6 +150,18 @@ class SettingsRepository(
 
     suspend fun setFontId(id: String) = store.setFontId(id)
 
+    // —— 学习模式（M6.0）——
+
+    /** 切换学习场景（"off" = 自由对话） */
+    suspend fun setStudyMode(id: String) = store.setStudyMode(id)
+
+    /** 当前学习场景 */
+    fun studyModeOf(s: AppSettings): com.ink.chat.domain.model.StudyMode =
+        com.ink.chat.domain.model.StudyMode.ofId(s.studyMode)
+
+    /** 记录复盘时间 */
+    suspend fun markReviewed(ts: Long = System.currentTimeMillis()) = store.setLastReviewAt(ts)
+
     private fun parseStringList(json: String): List<String> =
         if (json.isBlank()) emptyList()
         else runCatching {

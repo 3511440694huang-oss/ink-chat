@@ -34,4 +34,17 @@ object RetryPolicy {
         val jitter = (base * 0.5 * (Random.nextDouble() * 2 - 1)).toLong() // ±50%
         return Plan(true, (base + jitter).coerceAtLeast(500))
     }
+
+    /**
+     * M5.9 修正判定（配合 [plan]）：
+     * - 已有（半截）内容 → 不重试：重试会丢弃已收内容并从头重复生成；
+     * - 超时类错误最多重试 1 次（首试 + 1 次），避免「超长等待」。
+     *
+     * @param plan [plan] 结果
+     * @param hasContent 是否已收到部分内容
+     * @param isTimeout 是否超时类错误（SocketTimeoutException）
+     * @param attempt 已尝试次数（从 1 开始）
+     */
+    fun shouldRetry(plan: Plan, hasContent: Boolean, isTimeout: Boolean, attempt: Int): Boolean =
+        plan.shouldRetry && !hasContent && (!isTimeout || attempt < 2)
 }

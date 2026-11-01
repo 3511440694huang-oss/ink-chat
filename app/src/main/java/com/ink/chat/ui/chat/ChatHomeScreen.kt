@@ -42,12 +42,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.ink.chat.domain.model.ConversationUsage
 import com.ink.chat.domain.model.ErrorAction
 import com.ink.chat.domain.model.Message
 import com.ink.chat.domain.model.MessageRole
+import com.ink.chat.domain.model.StudyMode
 import com.ink.chat.domain.model.ThinkLevel
 import com.ink.chat.ui.components.InkChip
 import com.ink.chat.ui.components.InkConfirmDialog
@@ -60,9 +63,12 @@ import com.ink.chat.ui.components.InkPhrasesDialog
 import com.ink.chat.ui.components.InkSelectDialog
 import com.ink.chat.ui.components.InkSquareButton
 import com.ink.chat.ui.components.InkTopBar
+import com.ink.chat.ui.components.MathKeyboard
 import com.ink.chat.ui.components.InkUsageDialog
 import com.ink.chat.ui.components.inkClickable
 import com.ink.chat.ui.components.rememberNoFlingBehavior
+import com.ink.chat.ui.study.StudyCardActions
+import com.ink.chat.ui.study.StudyModeDialog
 import com.ink.chat.ui.theme.Ink
 import com.ink.chat.ui.theme.InkType
 import com.ink.chat.util.Pricing
@@ -79,6 +85,7 @@ import org.koin.androidx.compose.koinViewModel
 fun ChatHomeScreen(
     onOpenSessions: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenStudy: () -> Unit = {},
     vm: ChatViewModel = koinViewModel(),
 ) {
     val messages by vm.messages.collectAsState()
@@ -93,12 +100,17 @@ fun ChatHomeScreen(
     val uploadingFile by vm.uploadingFile.collectAsState()
     val pendingFile by vm.pendingFile.collectAsState()
     val phrases by vm.phrases.collectAsState()
+    val studyMode by vm.studyMode.collectAsState()
+    val wrongBookCount by vm.wrongBookCount.collectAsState()
 
-    var input by remember { mutableStateOf("") }
+    var input by remember { mutableStateOf(TextFieldValue("")) }
+    var showMath by rememberSaveable { mutableStateOf(false) }
+    var selectingId by remember { mutableStateOf<Long?>(null) }
     var showThinkPanel by remember { mutableStateOf(false) }
     var showJump by remember { mutableStateOf(false) }
     var showPhrases by remember { mutableStateOf(false) }
     var showUsage by remember { mutableStateOf(false) }
+    var showStudy by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<Message?>(null) }
     var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
 
@@ -126,8 +138,19 @@ fun ChatHomeScreen(
 
     // 切换会话（列表页点选 / 新建 / 跳转）：复位输入草稿与选中态（防呆：避免串话）
     LaunchedEffect(conversationId) {
-        input = ""
+        input = TextFieldValue("")
         selectedId = null
+        selectingId = null
+    }
+
+    /** 数学键盘：在光标（或选区）处插入片段，并把光标放到片段里 [back] 个字符之前 */
+    fun insertMath(snippet: String, back: Int) {
+        val text = input.text
+        val start = input.selection.min.coerceIn(0, text.length)
+        val end = input.selection.max.coerceIn(0, text.length)
+        val newText = text.substring(0, start) + snippet + text.substring(end)
+        val cursor = (start + snippet.length - back).coerceIn(0, newText.length)
+        input = TextFieldValue(newText, TextRange(cursor))
     }
 
     // 跳转快照：记录「跳转完成时」的会话与条数，用于抑制随后的「滚到底」一次
@@ -176,7 +199,10 @@ fun ChatHomeScreen(
             Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .inkClickable { selectedId = null }
+                .inkClickable {
+                    selectedId = null
+                    selectingId = null
+                }
         ) {
             if (messages.isEmpty()) {
                 Column(
@@ -208,9 +234,15 @@ fun ChatHomeScreen(
                         InkMessageBlock(
                             message = m,
                             selected = m.id == selectedId,
+                            selectionMode = selectingId == m.id,
                             lastAssistantId = lastAssistantId,
                             busy = sending,
-                            onClickBlock = { selectedId = if (selectedId == m.id) null else m.id },
+                            // 选择复制模式下，点正文不收起操作条（否则「完成」按钮会消失）
+                            onClickBlock = {
+                                if (selectingId != m.id) {
+                                    selectedId = if (selectedId == m.id) null else m.id
+                                }
+                            },
                             onCopy = {
                                 clipboard.setText(AnnotatedString(m.content))
                                 vm.notify("已复制。")
@@ -225,6 +257,15 @@ fun ChatHomeScreen(
                                 selectedId = null
                             },
                             onRetry = { vm.retry(m) },
+                            onToggleSelection = {
+                                selectingId = if (selectingId == m.id) null else m.id
+                            },
+                            studyActions = StudyCardActions(
+                                onSave = { card, wrong, chosen, reason ->
+                                    vm.saveToWrongBook(card, wrong, chosen, reason, m.id)
+                                },
+                                onOpenWrongBook = onOpenStudy,
+                            ),
                         )
                     }
                 }
@@ -292,6 +333,11 @@ fun ChatHomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(Ink.PadTight),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    InkChip(
+                        label = if (studyMode == StudyMode.OFF) "学堂" else "学堂·" + studyMode.label,
+                        selected = studyMode != StudyMode.OFF,
+                        onClick = { showStudy = true }
+                    )
                     InkChip("联网", selected = settings.webSearch) { vm.toggleWebSearch() }
                     InkChip(
                         label = "思考 · " + vm.thinkLevelOf(settings).label,
@@ -303,10 +349,16 @@ fun ChatHomeScreen(
                     ComposerAction("图片") { imageLauncher.launch("image/*") }
                     ComposerAction("文件") { fileLauncher.launch("*/*") }
                     ComposerAction("短语") { showPhrases = true }
+                    ComposerAction(if (showMath) "数学▾" else "数学") { showMath = !showMath }
                 }
                 // 本次对话用量行（M5.6：token / 缓存命中率 / 花费；独占一行防挤压，点击看明细）
                 usage?.takeIf { it.inputTokens + it.outputTokens > 0 }?.let { u ->
                     UsageLine(u) { showUsage = true }
+                }
+                // —— 数学快捷键盘（M6.1）——
+                if (showMath) {
+                    Spacer(Modifier.height(Ink.PadTight))
+                    MathKeyboard(onInsert = { snippet, back -> insertMath(snippet, back) })
                 }
                 Spacer(Modifier.height(Ink.PadTight))
                 Row(verticalAlignment = Alignment.Bottom) {
@@ -325,7 +377,7 @@ fun ChatHomeScreen(
                         InkSquareButton(
                             filled = true,
                             onClick = {
-                                if (input.isBlank() && pendingImage == null && pendingFile == null) {
+                                if (input.text.isBlank() && pendingImage == null && pendingFile == null) {
                                     vm.notify("先输入点什么。")
                                 } else if (uploadingImage) {
                                     vm.notify("图片正在上传，请稍候。")
@@ -335,8 +387,8 @@ fun ChatHomeScreen(
                                     // UI 侧预检：无 Key 不发请求、不清空输入（防丢字）
                                     vm.notifyNoApiKey()
                                 } else {
-                                    vm.send(input)
-                                    input = ""
+                                    vm.send(input.text)
+                                    input = TextFieldValue("")
                                 }
                             }
                         ) {
@@ -363,16 +415,36 @@ fun ChatHomeScreen(
         InkPhrasesDialog(
             phrases = phrases,
             onInsert = { p ->
-                input = when {
-                    input.isBlank() -> p
-                    input.endsWith("\n") || input.endsWith(" ") -> input + p
-                    else -> input + "\n" + p
-                }
+                val cur = input.text
+                input = TextFieldValue(
+                    when {
+                        cur.isBlank() -> p
+                        cur.endsWith("\n") || cur.endsWith(" ") -> cur + p
+                        else -> cur + "\n" + p
+                    }
+                )
                 showPhrases = false
             },
             onDelete = { i -> vm.removePhrase(i) },
             onAdd = { t -> vm.addPhrase(t) },
             onDismiss = { showPhrases = false }
+        )
+    }
+
+    // —— 学习模式面板（M6.0）——
+    if (showStudy) {
+        StudyModeDialog(
+            current = studyMode,
+            wrongBookCount = wrongBookCount,
+            onPick = { mode ->
+                vm.setStudyMode(mode)
+                showStudy = false
+            },
+            onOpenWrongBook = {
+                showStudy = false
+                onOpenStudy()
+            },
+            onDismiss = { showStudy = false },
         )
     }
 

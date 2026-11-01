@@ -32,6 +32,7 @@ class TexCompatTest {
         is TexNode.Boxed -> textOf(n.body)
         is TexNode.Stacked -> textOf(n.base)
         is TexNode.SizedDelim -> n.text
+        is TexNode.Tag -> if (n.paren) "(${n.text})" else n.text
     }
 
     private fun renderText(tex: String): String = textOf(TexParser.parse(tex))
@@ -175,12 +176,14 @@ class TexCompatTest {
     fun unicodeNewCommands() {
         assertEquals("x", TexUnicode.toUnicode("\\boxed{x}"))
         assertEquals("a b", TexUnicode.toUnicode("\\overset{a}{b}"))
-        assertEquals("v", TexUnicode.toUnicode("\\boldsymbol{v}"))
+        // M6.0：粗体走 Unicode 数学字母（𝒗），不再退化成普通 v
+        assertEquals("\uD835\uDC97", TexUnicode.toUnicode("\\boldsymbol{v}"))
         assertEquals("1/2", TexUnicode.toUnicode("\\cfrac{1}{2}"))
         assertEquals("x", TexUnicode.toUnicode("\\textcolor{red}{x}"))
         assertEquals("a+bₙ", TexUnicode.toUnicode("\\underbrace{a+b}_{n}"))
         assertEquals("[", TexUnicode.toUnicode("\\Big["))
-        assertEquals(" x", TexUnicode.toUnicode("{\\bf x}"))
+        // M6.0：toUnicode 结束时会 trim，声明丢弃后只剩内容本身
+        assertEquals("x", TexUnicode.toUnicode("{\\bf x}"))
         assertEquals("x", TexUnicode.toUnicode("{\\bf{x}}"))
         assertEquals("2H₂O", TexUnicode.toUnicode("\\ce{2H2O}"))
         assertTrue(TexUnicode.toUnicode("\\xrightarrow{高温}").contains("→"))
@@ -188,7 +191,8 @@ class TexCompatTest {
 
     @Test
     fun unicodeNewSymbols() {
-        assertTrue(TexUnicode.toUnicode("a\\mid b").contains("|"))
+        // \mid 现在是 U+2223 ∣（DIVIDES），不再是 ASCII 竖线
+        assertTrue(TexUnicode.toUnicode("a\\mid b").contains("\u2223"))
         assertTrue(TexUnicode.toUnicode("A\\implies B").contains("⟹"))
         assertTrue(TexUnicode.toUnicode("a\\perp b").contains("⊥"))
         assertTrue(TexUnicode.toUnicode("\\lfloor x \\rfloor").contains("⌊"))

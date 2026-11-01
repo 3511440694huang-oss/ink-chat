@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -224,6 +225,44 @@ fun InkInputField(
         decorationBox = { innerTextField ->
             Box {
                 if (value.isEmpty()) {
+                    Text(placeholder, color = Ink.InkMid, fontSize = InkType.Body)
+                }
+                innerTextField()
+            }
+        }
+    )
+}
+
+/**
+ * 输入框（带光标 / 选区版本，M6.1）。
+ * 数学键盘需要在光标处插入片段，因此需要 TextFieldValue 而非裸 String。
+ */
+@Composable
+fun InkInputField(
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    modifier: Modifier = Modifier,
+    placeholder: String = "输入消息…",
+    maxHeight: Dp = 132.dp
+) {
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier
+            .heightIn(min = 48.dp, max = maxHeight)
+            .border(Ink.StrongLine, Ink.Ink)
+            .background(Ink.Paper)
+            .padding(horizontal = 12.dp, vertical = 12.dp),
+        textStyle = TextStyle(
+            fontSize = InkType.Body,
+            color = Ink.Ink,
+            lineHeight = inkLh(28f),
+            fontFamily = LocalInkFontFamily.current,
+        ),
+        cursorBrush = SolidColor(Ink.Ink),
+        decorationBox = { innerTextField ->
+            Box {
+                if (value.text.isEmpty()) {
                     Text(placeholder, color = Ink.InkMid, fontSize = InkType.Body)
                 }
                 innerTextField()

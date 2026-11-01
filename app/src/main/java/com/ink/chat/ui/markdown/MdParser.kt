@@ -74,6 +74,20 @@ object MdParser {
                     }
                 }
 
+                // 裸环境块（\begin{…}…\end{…}，未包 $$）：DeepSeek 偶发写法（M6.0）
+                // 旧版会把整段 \begin{aligned}…\end{aligned} 当普通段落，公式全部漏字
+                trimmed.startsWith("\\begin{") -> {
+                    val sb = StringBuilder()
+                    while (i < lines.size) {
+                        val cur = lines[i]
+                        sb.append(cur).append('\n')
+                        i++
+                        if (cur.contains("\\end{")) break
+                    }
+                    val tex = sb.toString().trim()
+                    if (tex.isNotEmpty()) blocks += MdBlock.MathBlock(tex)
+                }
+
                 // 分割线
                 isDivider(trimmed) -> {
                     blocks += MdBlock.Divider
@@ -185,12 +199,37 @@ object MdParser {
                     sb.append(text[i + 1]); i += 2
                 }
 
+                // 裸 LaTeX 命令（M6.0）：模型漏写 $…$ 时仍按公式渲染，
+                // 只有命令名在白名单里才认（[TexBare]），普通文本不受影响
+                c == '\\' && i + 1 < n && text[i + 1].isLetter() -> {
+                    val end = TexBare.commandEnd(text, i)
+                    if (end != null) {
+                        flush()
+                        out += MdInline.Math(text.substring(i, end))
+                        i = end
+                    } else {
+                        sb.append(c); i++
+                    }
+                }
+
                 c == '`' -> {
                     val end = text.indexOf('`', i + 1)
                     if (end > i) {
                         flush(); out += MdInline.Code(text.substring(i + 1, end)); i = end + 1
                     } else {
                         sb.append(c); i++
+                    }
+                }
+
+                // 行内双美元 $$…$$（M6.0）：旧版在段落中会把 $$ 拆成两个 $，
+                // 结果屏幕上留下「$公式$」两侧的美元符号
+                c == '$' && i + 1 < n && text[i + 1] == '$' -> {
+                    val close = text.indexOf("$$", i + 2)
+                    val tex = if (close > i + 2) text.substring(i + 2, close).trim() else null
+                    if (tex != null && tex.isNotEmpty() && !tex.contains('\n')) {
+                        flush(); out += MdInline.Math(tex); i = close + 2
+                    } else {
+                        sb.append("$$"); i += 2
                     }
                 }
 
@@ -214,7 +253,10 @@ object MdParser {
                 c == '*' && i + 1 < n && text[i + 1] == '*' -> {
                     val end = text.indexOf("**", i + 2)
                     if (end > i + 2) {
-                        flush(); out += MdInline.Text(text.substring(i + 2, end), bold = true); i = end + 2
+                        // M6.0：内层递归解析——**$x^2$** 过去会把 "$x^2$" 原样当粗体文字
+                        flush()
+                        out += styled(parseInline(text.substring(i + 2, end)), bold = true)
+                        i = end + 2
                     } else {
                         sb.append(c); i++
                     }
@@ -225,7 +267,9 @@ object MdParser {
                     if (end > i + 1) {
                         val inner = text.substring(i + 1, end)
                         if (inner.isNotBlank() && !inner.startsWith(' ') && !inner.endsWith(' ') && !inner.contains('\n')) {
-                            flush(); out += MdInline.Text(inner, italic = true); i = end + 1
+                            flush()
+                            out += styled(parseInline(inner), italic = true)
+                            i = end + 1
                         } else {
                             sb.append(c); i++
                         }
@@ -237,7 +281,9 @@ object MdParser {
                 c == '~' && i + 1 < n && text[i + 1] == '~' -> {
                     val end = text.indexOf("~~", i + 2)
                     if (end > i + 2) {
-                        flush(); out += MdInline.Text(text.substring(i + 2, end), strike = true); i = end + 2
+                        flush()
+                        out += styled(parseInline(text.substring(i + 2, end)), strike = true)
+                        i = end + 2
                     } else {
                         sb.append(c); i++
                     }
@@ -267,6 +313,24 @@ object MdParser {
     }
 
     // —— 内部工具 ——
+
+    /** 把样式标记下移一层：内层已解析的 span 统一叠加上外层样式（M6.0） */
+    private fun styled(
+        inner: List<MdInline>,
+        bold: Boolean = false,
+        italic: Boolean = false,
+        strike: Boolean = false,
+    ): List<MdInline> = inner.map { s ->
+        if (s is MdInline.Text) {
+            s.copy(
+                bold = s.bold || bold,
+                italic = s.italic || italic,
+                strike = s.strike || strike,
+            )
+        } else {
+            s
+        }
+    }
 
     private fun headingLevel(line: String): Int? {
         if (!line.startsWith("#")) return null
@@ -345,6 +409,7 @@ object MdParser {
         return t.startsWith("```") || t.startsWith("~~~") ||
             t == "$$" || (t.startsWith("$$") && t.endsWith("$$") && t.length > 4) ||
             t == "\\[" || (t.startsWith("\\[") && t.endsWith("\\]") && t.length > 3) ||
+            t.startsWith("\\begin{") ||
             isDivider(t) || headingLevel(t) != null || t.startsWith(">") ||
             bulletBody(lines[i]) != null || orderedBody(lines[i]) != null ||
             (t.contains('|') && i + 1 < lines.size && isTableSeparator(lines[i + 1]))

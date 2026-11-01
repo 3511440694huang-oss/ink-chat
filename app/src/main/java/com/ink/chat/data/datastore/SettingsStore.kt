@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -31,6 +32,10 @@ data class AppSettings(
     val promptsJson: String = "",
     /** 自定义字体（M5.7；"system" 或 fonts/ 下文件名） */
     val fontId: String = "system",
+    /** 学习模式场景（M6.0；见 StudyMode.id） */
+    val studyMode: String = "off",
+    /** 错题本：最近一次复习时间（M6.0） */
+    val lastReviewAt: Long = 0L,
 )
 
 class SettingsStore(private val context: Context) {
@@ -51,6 +56,10 @@ class SettingsStore(private val context: Context) {
         val PROMPTS = stringPreferencesKey("prompts")
         /** 自定义字体（M5.7）："system" = 系统默认；其它 = fonts/ 目录下文件名 */
         val FONT_ID = stringPreferencesKey("font_id")
+
+        /** 学习模式场景（M6.0） */
+        val STUDY_MODE = stringPreferencesKey("study_mode")
+        val LAST_REVIEW_AT = longPreferencesKey("last_review_at")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { p ->
@@ -69,6 +78,8 @@ class SettingsStore(private val context: Context) {
             phrasesJson = p[Keys.PHRASES] ?: "",
             promptsJson = p[Keys.PROMPTS] ?: "",
             fontId = p[Keys.FONT_ID] ?: "system",
+            studyMode = p[Keys.STUDY_MODE] ?: "off",
+            lastReviewAt = p[Keys.LAST_REVIEW_AT] ?: 0L,
         )
     }
 
@@ -105,6 +116,12 @@ class SettingsStore(private val context: Context) {
 
     /** 自定义字体 id（M5.7） */
     suspend fun setFontId(v: String) = update { it[Keys.FONT_ID] = v }
+
+    /** 学习模式场景（M6.0） */
+    suspend fun setStudyMode(v: String) = update { it[Keys.STUDY_MODE] = v }
+
+    /** 记录一次复盘时间（M6.0；错题本按此提示「该整理了」） */
+    suspend fun setLastReviewAt(ts: Long) = update { it[Keys.LAST_REVIEW_AT] = ts }
 
     /** 备份恢复：批量写回显示 / 对话默认值 / 提示词 / 短语（不含 API Key——与设备密钥绑定，保持本机现值） */
     suspend fun restoreFrom(

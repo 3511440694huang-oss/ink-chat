@@ -107,12 +107,16 @@ class ChatRepository(
         return conversationDao.insert(ConversationEntity(createdAt = now, updatedAt = now))
     }
 
-    /** 发送一条消息（完整链路；M5：可携带图片附件 → 自动 vision 模型；M5.5：可携带文本文件） */
+    /**
+     * 发送一条消息（完整链路；M5：可携带图片附件 → 自动 vision 模型；M5.5：可携带文本文件）。
+     * M6.0：extraSystemPrompt = 学习模式提示词（与设置里的系统提示词拼接，后者在后）。
+     */
     suspend fun send(
         conversationId: Long,
         userText: String,
         attachments: List<OutgoingAttachment> = emptyList(),
         textFiles: List<OutgoingTextFile> = emptyList(),
+        extraSystemPrompt: String? = null,
     ): SendOutcome {
         val s = settings.current()
         val apiKey = CryptoManager.decrypt(s.apiKeyEnc)
@@ -149,14 +153,18 @@ class ChatRepository(
             )
         )
 
-        return performGeneration(conversationId, placeholderId, apiKey, s)
+        return performGeneration(conversationId, placeholderId, apiKey, s, extraSystemPrompt)
     }
 
     /**
      * 重试 / 重新生成（§2.1 A5/A10，§4.6 Regenerate）：
      * 复用目标消息行、不重复插入 user 消息；历史装配时排除该行自身与 failed 行。
      */
-    suspend fun regenerate(conversationId: Long, assistantMessageId: Long): SendOutcome {
+    suspend fun regenerate(
+        conversationId: Long,
+        assistantMessageId: Long,
+        extraSystemPrompt: String? = null,
+    ): SendOutcome {
         val s = settings.current()
         val apiKey = CryptoManager.decrypt(s.apiKeyEnc)
         if (apiKey.isNullOrBlank()) return SendOutcome.NoApiKey
@@ -166,7 +174,7 @@ class ChatRepository(
         if (row.role != "assistant") return SendOutcome.Failure("只支持重新生成回答。", ErrorAction.NONE)
 
         messageDao.resetForRetry(assistantMessageId)
-        return performGeneration(conversationId, assistantMessageId, apiKey, s)
+        return performGeneration(conversationId, assistantMessageId, apiKey, s, extraSystemPrompt)
     }
 
     /** 单条删除（§2.1 A8） */
@@ -400,6 +408,7 @@ class ChatRepository(
         assistantId: Long,
         apiKey: String,
         s: AppSettings,
+        extraSystemPrompt: String? = null,
     ): SendOutcome {
         var lastContent = ""
         var lastReasoning = ""
@@ -418,7 +427,7 @@ class ChatRepository(
                 history,
                 useTools = useWeb,
                 visionMsgId = visionMsgId,
-                systemPrompt = s.systemPrompt.takeIf { it.isNotBlank() },
+                systemPrompt = mergeSystemPrompt(extraSystemPrompt, s.systemPrompt),
             )
             if (history.isEmpty()) {
                 messageDao.finish(assistantId, "failed", "没有可用的上下文。", "", null, null, null, null)
@@ -493,6 +502,54 @@ class ChatRepository(
             conversationDao.touch(conversationId, System.currentTimeMillis())
             return SendOutcome.Failure("请求异常，请重试。", ErrorAction.RETRY)
         }
+    }
+
+    /** 学习模式提示词在前、用户自定义系统提示词在后（两者都空 → null，不注入） */
+    private fun mergeSystemPrompt(modePrompt: String?, userPrompt: String?): String? {
+        val parts = listOfNotNull(
+            modePrompt?.takeIf { it.isNotBlank() },
+            userPrompt?.takeIf { it.isNotBlank() },
+        )
+        return if (parts.isEmpty()) null else parts.joinToString("\n\n")
+    }
+
+    /**
+     * 错题复盘（M6.0「整理总结」）：把错题清单交给模型，生成薄弱点分析 + 复习计划。
+     * 不落库、不改会话——结果直接在错题本页展示。
+     */
+    suspend fun generateStudyReview(digest: String): String? {
+        if (digest.isBlank()) return null
+        val s = settings.current()
+        val apiKey = CryptoManager.decrypt(s.apiKeyEnc) ?: return null
+        val prompt = buildString {
+            append("下面是我的错题清单。请做一次「学习总结」，要求：\n")
+            append("1. 用 3–5 条指出我最薄弱的环节（按知识点归类，不要逐题复述）；\n")
+            append("2. 给出这周可执行的复习顺序（先补哪个、后补哪个，写清理由）；\n")
+            append("3. 针对最薄弱的 2 个知识点，各给 1 道自测题（含【答案】与【解析】）；\n")
+            append("4. 全文用中文，公式用 ${'$'}…${'$'} 包裹，控制在 800 字以内。\n\n")
+            append(digest)
+        }
+        val messages = listOf(
+            JsonObject().apply {
+                addProperty("role", "user")
+                addProperty("content", prompt)
+            }
+        )
+        val outcome = try {
+            api.chatCompletions(
+                apiKey = apiKey,
+                model = s.model,
+                messages = messages,
+                stream = false,
+                thinkingEnabled = false,
+                effort = null,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            return null
+        }
+        return if (outcome.ok && outcome.content.isNotBlank()) outcome.content.trim() else null
     }
 
     private fun autoTitle(text: String, textFiles: List<OutgoingTextFile>): String {

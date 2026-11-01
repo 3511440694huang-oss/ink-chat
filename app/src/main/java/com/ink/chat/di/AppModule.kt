@@ -7,6 +7,7 @@ import com.ink.chat.data.fonts.FontManager
 import com.ink.chat.data.repo.ChatRepository
 import com.ink.chat.data.repo.ConversationHolder
 import com.ink.chat.data.repo.SettingsRepository
+import com.ink.chat.data.repo.StudyRepository
 import com.ink.chat.data.repo.TextFileManager
 import com.ink.chat.data.repo.UploadManager
 import com.ink.chat.data.room.InkDatabase
@@ -28,9 +29,10 @@ val appModule = module {
 
     single {
         OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)   // 连接 10s（§4.5）
-            .readTimeout(120, TimeUnit.SECONDS)     // 读取 120s（流式场景另行禁用）
+            .connectTimeout(5, TimeUnit.SECONDS)    // 连接 5s（§4.5；快速失败）
+            .readTimeout(120, TimeUnit.SECONDS)     // 读取 120s（流式场景改为 90s 空闲超时）
             .writeTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(240, TimeUnit.SECONDS)     // 单请求总上限（M5.9：防挂起；流式/上传另行清零）
             .build()
     }
 
@@ -39,6 +41,7 @@ val appModule = module {
     single { get<InkDatabase>().messageDao() }
     single { get<InkDatabase>().usageDao() }
     single { get<InkDatabase>().modelCacheDao() }
+    single { get<InkDatabase>().studyDao() }
 
     single { SettingsStore(androidContext()) }
 
@@ -56,9 +59,11 @@ val appModule = module {
 
     single { ChatRepository(get(), get(), get(), get(), get(), get()) }
     single { SettingsRepository(get(), get(), get(), get()) }
+    single { StudyRepository(get()) }
 
-    viewModel { ChatViewModel(get(), get(), get(), get(), get()) }
+    viewModel { ChatViewModel(get(), get(), get(), get(), get(), get()) }
     viewModel { SessionsViewModel(get(), get()) }
     viewModel { SettingsViewModel(get(), get(), get(), get()) }
     viewModel { BalanceViewModel(get(), get()) }
+    viewModel { com.ink.chat.ui.study.MistakeBookViewModel(get(), get(), get()) }
 }

@@ -1,10 +1,17 @@
 package com.ink.chat.ui.markdown
 
 /**
- * TeX → Unicode 精排转换（M5.5）。
- * 用途：「行内公式」在当前 Compose 版本（1.6，无 InlineContent API）下的渲染方案——
- * 转成 Unicode 上/下标 + 数学符号文本；块级公式仍走 [TexRender] 的完整几何排版。
- * 失败安全：无法映射的片段按「^(…) / _(…)」降级，绝不丢失内容。
+ * TeX → Unicode 精排转换（M5.5 起；M6.0 全面对齐 [TexSymbols] 总表）。
+ *
+ * 用途：「行内公式」与「裸 LaTeX 修补」的渲染方案——转成 Unicode 上/下标 + 数学符号文本；
+ * 块级公式仍走 [TexRender] 的完整几何排版。
+ *
+ * M6.0 修复要点（「漏网之鱼」清零）：
+ * 1. 符号查询统一走 [TexSymbols]（覆盖面远大于旧表）；
+ * 2. `\tag{1}` 不再原样吐出，转成「(1)」；
+ * 3. `\mathbb/\mathcal/\mathfrak/\mathbf` 映射到 Unicode 数学字母（ℝ ℒ 𝔤 𝐀），不再退化成纯字母；
+ * 4. 未知命令**丢弃反斜杠**只显示命令名，屏幕上不会再出现 `\xxx` 原文；
+ * 5. 失败安全：任何异常返回原文，绝不丢失内容。
  */
 internal object TexUnicode {
 
@@ -28,7 +35,7 @@ internal object TexUnicode {
     )
 
     fun toUnicode(tex: String): String = try {
-        Conv(tex).run()
+        Conv(tex).run().trim()
     } catch (t: Throwable) {
         tex
     }
@@ -51,7 +58,7 @@ internal object TexUnicode {
                     }
                     c == '^' -> { i++; out.append(script(sup = true)) }
                     c == '_' -> { i++; out.append(script(sup = false)) }
-                    c == '&' -> i++ // 环境对齐符：行内近似下忽略（M5.6）
+                    c == '&' -> i++ // 环境对齐符：行内近似下忽略
                     else -> { out.append(c); i++ }
                 }
             }
@@ -67,8 +74,10 @@ internal object TexUnicode {
                 i += 2
                 return when (ch) {
                     '{', '}' -> ch.toString()
-                    '\\', ',', ';', ':', ' ' -> " "
+                    '\\' -> "；"            // 环境换行：行内用分号分隔
+                    ',', ';', ':', ' ', '>' -> " "
                     '!' -> ""
+                    '[' -> ""                // 行尾可选间距 \[2mm] 之类，直接丢弃
                     else -> ch.toString()
                 }
             }
@@ -76,13 +85,14 @@ internal object TexUnicode {
             while (k < s.length && s[k].isLetter()) k++
             val name = s.substring(j, k)
             i = k
-            return when (name) {
-                "frac", "dfrac", "tfrac", "cfrac" -> {
+            return when {
+                // —— 分数 / 根号 ——
+                name in FRAC_CMDS -> {
                     val a = group()
                     val b = group()
                     if (simpleAtom(a) && simpleAtom(b)) "$a/$b" else "($a)/($b)"
                 }
-                "sqrt" -> {
+                name == "sqrt" -> {
                     var idx: String? = null
                     if (i < s.length && s[i] == '[') {
                         i++
@@ -98,34 +108,38 @@ internal object TexUnicode {
                         "$idx√($b)"
                     }
                 }
-                "text", "mathrm", "operatorname", "mathbf", "mathit", "mathcal", "mathbb", "mathsf", "mathtt" ->
-                    group()
-                // 字体 / 样式 / 颜色 / 空白声明（M5.7）：降级为「保留内容、丢弃修饰」
-                "boldsymbol", "bm", "mathscr", "mathfrak", "mathnormal",
-                "mathop", "mathrel", "mathbin", "mathord", "mathpunct",
-                "mathopen", "mathclose" -> group()
-                "bf", "rm", "it", "sf", "tt", "cal", "frak" -> ""
-                "color" -> {
-                    group()
-                    ""
-                }
-                "textcolor" -> {
-                    group()
-                    group()
-                }
-                "hspace", "vspace", "kern", "mkern", "phantom", "hphantom", "vphantom" -> {
+                // —— 字体样式：映射到 Unicode 数学字母 ——
+                name in TexSymbols.styleCommands -> style(name, group())
+                // —— 文本模式（内容原样）——
+                name in TexSymbols.textCommands -> group()
+                // —— 旧式声明：丢弃（其后的内容继续按普通字符渲染）——
+                name in TexSymbols.oldStyleDeclarations -> ""
+                // —— 颜色：墨屏无彩色，保留内容 ——
+                name == "color" -> { group(); "" }
+                name == "textcolor" -> { group(); group() }
+                // —— 空白 / 尺寸 / 规则线：丢弃 ——
+                name in DROP_WITH_ARG -> {
+                    if (i < s.length && s[i] == '*') i++ // \hspace*{…} 的星号变体
                     group()
                     ""
                 }
-                "hline", "cline" -> ""
-                "big", "Big", "bigg", "Bigg", "bigm",
-                "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr" -> ""
-                // 方框 / 标注 / 上下叠（M5.7）
-                "boxed", "underbrace", "overbrace" -> group()
-                // mhchem（M5.8）：\ce / \pu → 元素下标化文本，再走 Unicode 近似
-                "ce", "pu" -> Conv(TexParser.ceToTex(rawGroup())).run()
-                // 长箭头（M5.8）：\xrightarrow[下]{上} 等
-                "xrightarrow", "xleftarrow", "xleftrightarrow" -> {
+                name in TexSymbols.droppedCommands -> ""
+                name in TexSymbols.spacing -> if ((TexSymbols.spacing[name] ?: 0f) > 0f) " " else ""
+                name == "hline" || name == "cline" -> ""
+                // —— 定界符尺寸修饰 ——
+                name in BIG_DELIMS -> ""
+                // —— 方框 / 上下叠 ——
+                name == "boxed" -> group()
+                name == "underbrace" || name == "overbrace" -> group()
+                name == "overset" || name == "underset" || name == "stackrel" -> {
+                    val a = group()
+                    val b = group()
+                    if (name == "underset") "$b $a" else "$a $b"
+                }
+                // —— mhchem ——
+                name == "ce" || name == "pu" -> Conv(TexParser.ceToTex(rawGroup())).run()
+                // —— 长箭头 ——
+                name == "xrightarrow" || name == "xleftarrow" || name == "xleftrightarrow" -> {
                     var below: String? = null
                     if (i < s.length && s[i] == '[') {
                         i++
@@ -135,42 +149,48 @@ internal object TexUnicode {
                         below = sb.toString()
                     }
                     val above = group()
-                    val arrow = when (name) { "xleftarrow" -> "←"; "xleftrightarrow" -> "↔"; else -> "→" }
+                    val arrow = when (name) {
+                        "xleftarrow" -> "←"
+                        "xleftrightarrow" -> "↔"
+                        else -> "→"
+                    }
                     if (below.isNullOrBlank()) "$arrow$above" else "$arrow$below,$above"
                 }
-                "overset", "underset", "stackrel" -> {
-                    val a = group()
-                    val b = group()
-                    "$a $b"
+                // —— 编号（M6.0）——
+                name == "tag" -> {
+                    var paren = true
+                    if (i < s.length && s[i] == '*') { i++; paren = false }
+                    val t = group()
+                    if (t.isBlank()) "" else " " + (if (paren) "($t)" else t)
                 }
-                "left", "right" -> delim()
-                "sum" -> "∑"
-                "prod" -> "∏"
-                "int" -> "∫"
-                "iint" -> "∬"
-                "oint" -> "∮"
-                "lim" -> "lim"
-                "displaystyle", "textstyle", "limits", "nolimits" -> ""
-                "binom" -> {
+                name == "eqref" -> " (${group()})"
+                name == "label" -> { group(); "" }
+                // —— 定界符 ——
+                name == "left" || name == "right" -> delim()
+                // —— 重音符 ——
+                name in ACCENTS -> combine(ACCENTS.getValue(name), group())
+                // —— 环境 ——
+                name == "begin" -> env()
+                name == "end" -> { group(); "" }
+                name == "binom" -> {
                     val a = group()
                     val b = group()
                     "C($a, $b)"
                 }
-                "overline", "bar" -> combine('\u0305', group())
-                "hat", "widehat" -> combine('\u0302', group())
-                "vec", "overrightarrow" -> combine('\u20D7', group())
-                "overleftarrow" -> combine('\u20D0', group())
-                "dot" -> combine('\u0307', group())
-                "ddot" -> combine('\u0308', group())
-                "tilde", "widetilde" -> combine('\u0303', group())
-                "acute" -> combine('\u0301', group())
-                "grave" -> combine('\u0300', group())
-                "breve" -> combine('\u0306', group())
-                "check" -> combine('\u030C', group())
-                "mathring" -> combine('\u030A', group())
-                "begin" -> env()
-                "end" -> { group(); "" }
-                else -> TexParser.symbolCharOf(name) ?: ("\\" + name)
+                // —— 常见「非标准但模型爱用」的命令（M6.0）——
+                name == "pmod" -> " (mod ${group()})"
+                name == "bmod" -> "mod"
+                name == "abs" -> "|${group()}|"
+                name == "norm" -> "‖${group()}‖"
+                name == "underline" -> group()
+                name == "smash" || name == "substack" || name == "mathclap" -> group()
+                name == "xlongequal" -> "=${group()}"
+                // —— 符号总表 ——
+                else -> {
+                    // \operatorname*{arg} 的星号修饰：吞掉，不留在正文
+                    if (i < s.length && s[i] == '*' && name == "operatorname") i++
+                    TexSymbols.charOf(name) ?: stripBackslash(name)
+                }
             }
         }
 
@@ -230,7 +250,19 @@ internal object TexUnicode {
         /** \left / \right 后的定界符 */
         private fun delim(): String {
             if (i < s.length) {
-                if (s[i] == '\\') return cmd()
+                if (s[i] == '\\') {
+                    val save = i
+                    i++
+                    if (i < s.length && s[i].isLetter()) {
+                        var k = i
+                        while (k < s.length && s[k].isLetter()) k++
+                        val nm = s.substring(i, k)
+                        i = k
+                        return TexSymbols.charOf(nm) ?: stripBackslash(nm)
+                    }
+                    i = save
+                    return cmd()
+                }
                 val c = s[i]
                 i++
                 return if (c == '.') "" else c.toString()
@@ -246,8 +278,15 @@ internal object TexUnicode {
         /** 单原子（1 个字母/数字）：可省去括号，如 a/b、√x */
         private fun simpleAtom(s: String): Boolean = s.length == 1 && s[0].isLetterOrDigit()
 
+        /** 字体样式：逐字映射到 Unicode 数学字母（未覆盖字符原样保留） */
+        private fun style(name: String, body: String): String =
+            body.map { TexSymbols.styleChar(name, it, italic = false) }.joinToString("")
+
+        /** 未知命令兜底：只留命令名，绝不把反斜杠漏到屏幕上 */
+        private fun stripBackslash(name: String): String = name
+
         /**
-         * 环境（cases / aligned / pmatrix…；M5.6）：
+         * 环境（cases / aligned / matrix…）：
          * 逐行收集（\\ 分行、& 对齐符忽略），行内近似为「{ a；b }」/「(a b)」等。
          * v1 不支持嵌套环境（实践场景极少）。
          */
@@ -264,6 +303,11 @@ internal object TexUnicode {
                         rows += cur.toString()
                         cur.setLength(0)
                         i += 2
+                        // 行尾可选间距 \\[2mm]
+                        if (i < s.length && s[i] == '[') {
+                            while (i < s.length && s[i] != ']') i++
+                            if (i < s.length) i++
+                        }
                         continue
                     }
                     if (s.startsWith("\\end", i)) {
@@ -290,6 +334,29 @@ internal object TexUnicode {
                 "Vmatrix" -> "‖$body‖"
                 else -> body
             }
+        }
+
+        private companion object {
+            val FRAC_CMDS = setOf("frac", "dfrac", "tfrac", "cfrac")
+            val DROP_WITH_ARG = setOf(
+                "hspace", "vspace", "kern", "mkern", "phantom", "hphantom", "vphantom",
+                "rule", "raisebox",
+            )
+            val BIG_DELIMS = setOf(
+                "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr",
+                "biggl", "biggr", "bigm", "Bigm",
+            )
+            val ACCENTS = mapOf(
+                "overline" to '\u0305', "bar" to '\u0305',
+                "hat" to '\u0302', "widehat" to '\u0302',
+                "vec" to '\u20D7', "overrightarrow" to '\u20D7',
+                "overleftarrow" to '\u20D0',
+                "dot" to '\u0307', "ddot" to '\u0308',
+                "tilde" to '\u0303', "widetilde" to '\u0303',
+                "acute" to '\u0301', "grave" to '\u0300',
+                "breve" to '\u0306', "check" to '\u030C',
+                "mathring" to '\u030A',
+            )
         }
     }
 }

@@ -7,6 +7,7 @@ import com.ink.chat.data.datastore.AppSettings
 import com.ink.chat.data.repo.ChatRepository
 import com.ink.chat.data.repo.ConversationHolder
 import com.ink.chat.data.repo.SettingsRepository
+import com.ink.chat.data.repo.StudyRepository
 import com.ink.chat.data.repo.TextFileManager
 import com.ink.chat.data.repo.UploadManager
 import com.ink.chat.domain.model.ConversationUsage
@@ -15,6 +16,8 @@ import com.ink.chat.domain.model.Message
 import com.ink.chat.domain.model.OutgoingAttachment
 import com.ink.chat.domain.model.OutgoingTextFile
 import com.ink.chat.domain.model.SendOutcome
+import com.ink.chat.domain.model.StudyCard
+import com.ink.chat.domain.model.StudyMode
 import com.ink.chat.domain.model.ThinkLevel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -22,6 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -39,6 +43,7 @@ class ChatViewModel(
     private val holder: ConversationHolder,
     private val uploader: UploadManager,
     private val fileReader: TextFileManager,
+    private val studyRepo: StudyRepository,
 ) : ViewModel() {
 
     /** 当前会话（列表页切换会话 / 新建时由 holder 驱动；null = 尚未挂载） */
@@ -62,6 +67,15 @@ class ChatViewModel(
 
     val settings: StateFlow<AppSettings> = settingsRepo.settings
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
+
+    /** 当前学习场景（M6.0；持久化在设置里，跨会话保留） */
+    val studyMode: StateFlow<StudyMode> = settingsRepo.settings
+        .map { StudyMode.ofId(it.studyMode) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, StudyMode.OFF)
+
+    /** 错题本题目数（对话页 chip 上显示；随收藏动作刷新） */
+    private val _wrongBookCount = MutableStateFlow(0)
+    val wrongBookCount: StateFlow<Int> = _wrongBookCount
 
     data class Notice(
         val text: String,
@@ -110,6 +124,7 @@ class ChatViewModel(
             if (holder.current.value == null) {
                 holder.current.value = chatRepo.ensureConversation()
             }
+            refreshWrongBookCount()
         }
     }
 
@@ -153,7 +168,9 @@ class ChatViewModel(
             try {
                 val att = img?.let { listOf(OutgoingAttachment(it.fileId, it.fileName)) } ?: emptyList()
                 val files = file?.let { listOf(OutgoingTextFile(it.fileName, it.content)) } ?: emptyList()
-                handleOutcome(chatRepo.send(id, t, att, files))
+                handleOutcome(
+                    chatRepo.send(id, t, att, files, extraSystemPrompt = studyMode.value.prompt.ifBlank { null })
+                )
             } finally {
                 _sending.value = false
             }
@@ -239,7 +256,9 @@ class ChatViewModel(
             val id = holder.current.filterNotNull().first()
             _sending.value = true
             try {
-                handleOutcome(chatRepo.regenerate(id, message.id))
+                handleOutcome(
+                    chatRepo.regenerate(id, message.id, extraSystemPrompt = studyMode.value.prompt.ifBlank { null })
+                )
             } finally {
                 _sending.value = false
             }
@@ -279,4 +298,55 @@ class ChatViewModel(
     }
 
     fun thinkLevelOf(s: AppSettings): ThinkLevel = settingsRepo.thinkLevelOf(s)
+
+    // —— 学习模式（M6.0）——
+
+    /** 切换学习场景 */
+    fun setStudyMode(mode: StudyMode) {
+        viewModelScope.launch { settingsRepo.setStudyMode(mode.id) }
+        _notice.value = Notice(
+            if (mode == StudyMode.OFF) "已退出学习模式。" else "学习模式：${mode.label} · ${mode.desc}"
+        )
+    }
+
+    /**
+     * 收藏一道题到错题本。
+     * @param wrong 是否记为「做错了」（true 会写一条流水 + 错误次数 +1）
+     */
+    fun saveToWrongBook(
+        card: StudyCard,
+        wrong: Boolean,
+        chosen: String? = null,
+        reason: String? = null,
+        messageId: Long? = null,
+    ) {
+        viewModelScope.launch {
+            val convId = holder.current.value
+            if (wrong && reason != null && chosen != null) {
+                // 已经记过一次，这里只补「错在哪一步」，不再新增流水
+                studyRepo.annotateReason(card, reason)
+            } else if (wrong) {
+                studyRepo.recordWrong(card, chosen, reason, null, convId, messageId)
+            } else {
+                studyRepo.saveCard(card, convId, messageId)
+            }
+            refreshWrongBookCount()
+            _notice.value = Notice(if (wrong) "已记入错题本。" else "已收藏（不计错）。")
+        }
+    }
+
+    /** 重做错题时再记一次错误 */
+    fun saveAgain(questionId: Long, chosen: String?, reason: String?) {
+        viewModelScope.launch {
+            studyRepo.recordWrongAgain(questionId, chosen, reason)
+            refreshWrongBookCount()
+            _notice.value = Notice("已更新错题记录。")
+        }
+    }
+
+    fun refreshWrongBookCount() {
+        viewModelScope.launch {
+            _wrongBookCount.value = runCatching { studyRepo.activeCount() }.getOrDefault(0)
+        }
+    }
 }

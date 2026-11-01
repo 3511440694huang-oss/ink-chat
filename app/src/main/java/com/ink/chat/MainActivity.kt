@@ -22,6 +22,7 @@ import com.ink.chat.ui.balance.BalanceScreen
 import com.ink.chat.ui.chat.ChatHomeScreen
 import com.ink.chat.ui.sessions.SessionsScreen
 import com.ink.chat.ui.settings.SettingsScreen
+import com.ink.chat.ui.study.MistakeBookScreen
 import com.ink.chat.ui.theme.InkTheme
 import com.ink.chat.ui.theme.THEME_INVERSE
 import com.ink.chat.ui.theme.inkFontFamilyOf
@@ -90,6 +91,7 @@ object Routes {
     const val SESSIONS = "sessions"
     const val SETTINGS = "settings"
     const val BALANCE = "balance"
+    const val STUDY = "study"
 }
 
 @Composable
@@ -106,7 +108,8 @@ fun AppNav() {
         composable(Routes.CHAT) {
             ChatHomeScreen(
                 onOpenSessions = { nav.navigate(Routes.SESSIONS) },
-                onOpenSettings = { nav.navigate(Routes.SETTINGS) }
+                onOpenSettings = { nav.navigate(Routes.SETTINGS) },
+                onOpenStudy = { nav.navigate(Routes.STUDY) }
             )
         }
         composable(Routes.SESSIONS) {
@@ -120,6 +123,9 @@ fun AppNav() {
         }
         composable(Routes.BALANCE) {
             BalanceScreen(onBack = { nav.popBackStack() })
+        }
+        composable(Routes.STUDY) {
+            MistakeBookScreen(onBack = { nav.popBackStack() })
         }
     }
 }

@@ -50,6 +50,13 @@ internal sealed class TexNode {
 
     /** 显式尺寸定界符（\\big / \\Big / \\bigg / \\Bigg；M5.8）：heightEm = 目标总高（1.2 / 1.8 / 2.4 / 3.0 em） */
     data class SizedDelim(val text: String, val heightEm: Float) : TexNode()
+
+    /**
+     * 公式编号（\\tag{1} / \\tag*{1}；M6.0）。
+     * 旧版未识别，会把「\\tag」当作未知命令原样吐回，是「漏网之鱼」里最常见的一种。
+     * paren=true 对应 \\tag（补圆括号，amsmath 语义），false 对应 \\tag*（原样）。
+     */
+    data class Tag(val text: String, val paren: Boolean = true) : TexNode()
 }
 
 // —— 解析器 ——
@@ -65,96 +72,11 @@ internal object TexParser {
         object Under : Tok()
     }
 
-    private val SYMBOLS: Map<String, Pair<String, Boolean>> = mapOf(
-        // 希腊字母（小写斜体）
-        "alpha" to ("α" to true), "beta" to ("β" to true), "gamma" to ("γ" to true),
-        "delta" to ("δ" to true), "epsilon" to ("ε" to true), "varepsilon" to ("ε" to true),
-        "zeta" to ("ζ" to true), "eta" to ("η" to true), "theta" to ("θ" to true),
-        "vartheta" to ("ϑ" to true), "iota" to ("ι" to true), "kappa" to ("κ" to true),
-        "lambda" to ("λ" to true), "mu" to ("μ" to true), "nu" to ("ν" to true),
-        "xi" to ("ξ" to true), "pi" to ("π" to true), "varpi" to ("ϖ" to true),
-        "rho" to ("ρ" to true), "sigma" to ("σ" to true), "varsigma" to ("ς" to true),
-        "tau" to ("τ" to true), "upsilon" to ("υ" to true), "phi" to ("φ" to true),
-        "varphi" to ("ϕ" to true), "chi" to ("χ" to true), "psi" to ("ψ" to true),
-        "omega" to ("ω" to true),
-        "Gamma" to ("Γ" to false), "Delta" to ("Δ" to false), "Theta" to ("Θ" to false),
-        "Lambda" to ("Λ" to false), "Xi" to ("Ξ" to false), "Pi" to ("Π" to false),
-        "Sigma" to ("Σ" to false), "Upsilon" to ("Υ" to false), "Phi" to ("Φ" to false),
-        "Psi" to ("Ψ" to false), "Omega" to ("Ω" to false),
-        // 运算符
-        "times" to ("×" to false), "div" to ("÷" to false), "pm" to ("±" to false),
-        "mp" to ("∓" to false), "cdot" to ("·" to false), "ast" to ("∗" to false),
-        "star" to ("⋆" to false), "circ" to ("∘" to false), "bullet" to ("•" to false),
-        "oplus" to ("⊕" to false), "otimes" to ("⊗" to false), "odot" to ("⊙" to false),
-        // 关系
-        "le" to ("≤" to false), "leq" to ("≤" to false), "ge" to ("≥" to false),
-        "geq" to ("≥" to false), "ne" to ("≠" to false), "neq" to ("≠" to false),
-        "approx" to ("≈" to false), "equiv" to ("≡" to false), "sim" to ("∼" to false),
-        "simeq" to ("≃" to false), "cong" to ("≅" to false), "propto" to ("∝" to false),
-        "ll" to ("≪" to false), "gg" to ("≫" to false), "doteq" to ("≐" to false),
-        "asymp" to ("≍" to false), "prec" to ("≺" to false), "succ" to ("≻" to false),
-        "preceq" to ("⪯" to false), "succeq" to ("⪰" to false),
-        "mid" to ("|" to false), "parallel" to ("∥" to false), "perp" to ("⊥" to false),
-        "vdash" to ("⊢" to false), "dashv" to ("⊣" to false),
-        // 集合 / 逻辑
-        "infty" to ("∞" to false), "partial" to ("∂" to true), "nabla" to ("∇" to false),
-        "forall" to ("∀" to false), "exists" to ("∃" to false), "in" to ("∈" to false),
-        "notin" to ("∉" to false), "ni" to ("∋" to false), "subset" to ("⊂" to false),
-        "subseteq" to ("⊆" to false), "supset" to ("⊃" to false), "supseteq" to ("⊇" to false),
-        "cup" to ("∪" to false), "cap" to ("∩" to false), "setminus" to ("∖" to false),
-        "sqcup" to ("⊔" to false), "sqcap" to ("⊓" to false),
-        "emptyset" to ("∅" to false), "varnothing" to ("∅" to false), "neg" to ("¬" to false),
-        "lnot" to ("¬" to false), "top" to ("⊤" to false), "bot" to ("⊥" to false),
-        "land" to ("∧" to false), "lor" to ("∨" to false), "wedge" to ("∧" to false),
-        "vee" to ("∨" to false), "therefore" to ("∴" to false), "because" to ("∵" to false),
-        // 箭头
-        "to" to ("→" to false), "rightarrow" to ("→" to false), "leftarrow" to ("←" to false),
-        "gets" to ("←" to false),
-        "Rightarrow" to ("⇒" to false), "Leftarrow" to ("⇐" to false),
-        "implies" to ("⟹" to false), "impliedby" to ("⟸" to false), "iff" to ("⟺" to false),
-        "Longrightarrow" to ("⟹" to false), "Longleftarrow" to ("⟸" to false),
-        "Longleftrightarrow" to ("⟺" to false),
-        "leftrightarrow" to ("↔" to false), "mapsto" to ("↦" to false),
-        "uparrow" to ("↑" to false), "downarrow" to ("↓" to false),
-        "nearrow" to ("↗" to false), "searrow" to ("↘" to false),
-        "swarrow" to ("↙" to false), "nwarrow" to ("↖" to false),
-        "longrightarrow" to ("⟶" to false), "longleftarrow" to ("⟵" to false),
-        // 大运算符
-        "sum" to ("∑" to false), "prod" to ("∏" to false), "int" to ("∫" to false),
-        "iint" to ("∬" to false), "oint" to ("∮" to false), "lim" to ("lim" to false),
-        "bigcup" to ("⋃" to false), "bigcap" to ("⋂" to false), "coprod" to ("∐" to false),
-        "bigcirc" to ("◯" to false), "bigoplus" to ("⨁" to false), "bigotimes" to ("⨂" to false),
-        "bigodot" to ("⨀" to false),
-        // 杂项
-        "cdots" to ("⋯" to false), "ldots" to ("…" to false), "dots" to ("…" to false),
-        "vdots" to ("⋮" to false), "ddots" to ("⋱" to false), "angle" to ("∠" to false),
-        "degree" to ("°" to false), "prime" to ("′" to false), "dagger" to ("†" to false),
-        "ddagger" to ("‡" to false), "diamond" to ("⋄" to false), "ominus" to ("⊖" to false),
-        "square" to ("□" to false), "triangle" to ("△" to false), "checkmark" to ("✓" to false),
-        "hbar" to ("ℏ" to false), "ell" to ("ℓ" to true), "aleph" to ("ℵ" to false),
-        "varkappa" to ("ϰ" to true), "wp" to ("℘" to false),
-        "Re" to ("ℜ" to false), "Im" to ("ℑ" to false),
-        // 函数名（直立）
-        "sin" to ("sin" to false), "cos" to ("cos" to false), "tan" to ("tan" to false),
-        "cot" to ("cot" to false), "sec" to ("sec" to false), "csc" to ("csc" to false),
-        "arcsin" to ("arcsin" to false), "arccos" to ("arccos" to false), "arctan" to ("arctan" to false),
-        "sinh" to ("sinh" to false), "cosh" to ("cosh" to false), "tanh" to ("tanh" to false),
-        "log" to ("log" to false), "ln" to ("ln" to false), "lg" to ("lg" to false),
-        "exp" to ("exp" to false), "max" to ("max" to false), "min" to ("min" to false),
-        "sup" to ("sup" to false), "inf" to ("inf" to false), "det" to ("det" to false),
-        "dim" to ("dim" to false), "gcd" to ("gcd" to false), "mod" to ("mod" to false),
-        "bmod" to ("mod" to false), "ker" to ("ker" to false), "arg" to ("arg" to false),
-        "deg" to ("deg" to false), "sgn" to ("sgn" to false), "Pr" to ("Pr" to false),
-        // 定界符
-        "{" to ("{" to false), "}" to ("}" to false), "lbrace" to ("{" to false),
-        "rbrace" to ("}" to false), "langle" to ("⟨" to false), "rangle" to ("⟩" to false),
-        "lvert" to ("|" to false), "rvert" to ("|" to false), "vert" to ("|" to false),
-        "Vert" to ("‖" to false), "lVert" to ("‖" to false), "rVert" to ("‖" to false),
-        "lfloor" to ("⌊" to false), "rfloor" to ("⌋" to false),
-        "lceil" to ("⌈" to false), "rceil" to ("⌉" to false),
-    )
+    /** 符号总表（M6.0 起统一由 [TexSymbols] 提供，行内 / 块级共用同一份） */
+    private val SYMBOLS: Map<String, Pair<String, Boolean>> = TexSymbols.map
 
-    private val BIG_OPS = setOf("sum", "prod", "int", "iint", "oint", "lim")
+    /** 大运算符（上下限按显示风格叠放）——统一由 [TexSymbols] 提供 */
+    private val BIG_OPS: Set<String> = TexSymbols.bigOps
 
     /** 符号表查询（供 TexUnicode 复用） */
     internal fun symbolCharOf(name: String): String? = SYMBOLS[name]?.first
@@ -321,14 +243,20 @@ internal object TexParser {
                     return TexNode.Sqrt(parseArg(), index)
                 }
                 "text", "mathrm", "operatorname" -> {
-                    return TexNode.Sym(toPlainText(parseArg()), italic = false)
+                    val body = parseArg()
+                    // \operatorname*{arg} 的星号修饰：吞掉，不留在正文
+                    val pt = peek()
+                    if (name == "operatorname" && pt is Tok.Ch && pt.c == '*') next()
+                    return TexNode.Sym(toPlainText(body), italic = false)
                 }
-                "mathbf", "mathit", "mathcal", "mathbb", "mathsf", "mathtt" -> {
-                    // 样式透传（v1：内容原样渲染）
-                    return parseArg()
-                }
-                // 字体声明 / 样式声明（M5.7）：透传内容（墨屏无彩色与字体族，降级不丢内容）
-                "boldsymbol", "bm", "mathscr", "mathfrak", "mathnormal",
+                // —— 字体样式（M6.0）：映射到 Unicode 数学字母，而不是丢弃样式 ——
+                // \mathbb{R} → ℝ、\mathcal{L} → ℒ、\mathfrak{g} → 𝔤、\mathbf{A} → 𝐀
+                // 未覆盖字符（中文 / 标点 / 希腊）原样保留，不丢内容。
+                "mathbb", "Bbb", "mathbbm", "mathds",
+                "mathcal", "mathscr", "mathfrak",
+                "mathbf", "boldsymbol", "bm", "mathit" -> return styleApply(name, parseArg())
+                // 旧版透传（墨屏无字体族差异，但保留内容）
+                "mathsf", "mathtt", "mathnormal",
                 "mathop", "mathrel", "mathbin", "mathord", "mathpunct",
                 "mathopen", "mathclose" -> return parseArg()
                 // 声明式旧字体命令（\bf x 等）：忽略声明本身，后续内容继续渲染
@@ -343,7 +271,11 @@ internal object TexParser {
                     return parseArg()
                 }
                 // 空白 / 尺寸 / 线命令（M5.7）：忽略（不残留 \"\\cmd" 文本）
-                "hspace", "vspace", "kern", "mkern", "phantom", "hphantom", "vphantom" -> {
+                "hspace", "vspace", "hspace*", "vspace*", "kern", "mkern",
+                "phantom", "hphantom", "vphantom" -> {
+                    // 星号变体（\hspace*{1em}）：吞掉星号再取参数
+                    val pt = peek()
+                    if (pt is Tok.Ch && pt.c == '*') next()
                     parseArg()
                     return null
                 }
@@ -412,6 +344,16 @@ internal object TexParser {
                     return TexNode.Group(emptyList())
                 }
                 "binom" -> return TexNode.Fence("(", ")", TexNode.Frac(parseArg(), parseArg()))
+                // —— 常见「非标准但模型爱用」的命令（M6.0）——
+                "pmod" -> return TexNode.Group(
+                    listOf(TexNode.Sp(0.33f), TexNode.Sym("(mod ", false), parseArg(), TexNode.Sym(")", false))
+                )
+                "bmod" -> return TexNode.Sym("mod", false)
+                "abs" -> return TexNode.Fence("|", "|", parseArg())
+                "norm" -> return TexNode.Fence("‖", "‖", parseArg())
+                "underline" -> return parseArg()
+                "smash", "substack", "mathclap", "mathllap", "mathrlap" -> return parseArg()
+                "xlongequal" -> return TexNode.Stacked(TexNode.Sym("=", false), top = parseArg())
                 "overline", "bar" -> return TexNode.Accent("‾", parseArg())
                 "hat", "widehat" -> return TexNode.Accent("^", parseArg())
                 "vec", "overrightarrow" -> return TexNode.Accent("→", parseArg())
@@ -435,18 +377,26 @@ internal object TexParser {
                     return TexNode.Fence(open, close, body)
                 }
                 "right" -> return null // 由 parseSeq 截停，保险
-                "displaystyle", "textstyle", "limits", "nolimits" -> return null
-                ",", ";", ":", " ", "quad", "qquad", "!" -> {
-                    val em = when (name) {
-                        "," -> 0.17f
-                        ";" -> 0.28f
-                        ":" -> 0.22f
-                        " " -> 0.33f
-                        "quad" -> 1.0f
-                        "qquad" -> 2.0f
-                        else -> 0f // \! 负空格 v1 忽略
-                    }
-                    return TexNode.Sp(em)
+                // —— 公式编号 / 标签（M6.0）——
+                // \tag{1} → 末尾右挂「(1)」；\tag*{1} → 原样「1」；\eqref{a} → 「(a)」
+                // 旧版未识别，会把命令原样吐成文本（「\tag」漏字最常见来源）
+                "tag" -> {
+                    var paren = true
+                    val pt = peek()
+                    if (pt is Tok.Ch && pt.c == '*') { next(); paren = false }
+                    val raw = readRawGroupText() ?: (readBraceName() ?: "")
+                    return TexNode.Tag(inlineTexToPlain(raw), paren)
+                }
+                "eqref" -> return TexNode.Tag(inlineTexToPlain(readBraceName() ?: ""), paren = true)
+                "label" -> {
+                    readBraceName()
+                    return null
+                }
+                "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle",
+                "limits", "nolimits", "nonumber", "notag" -> return null
+                ",", ";", ":", " ", "quad", "qquad", "!", "enspace", "thinspace",
+                "medspace", "thickspace", "negthinspace", "negmedspace", "negthickspace" -> {
+                    return TexNode.Sp(TexSymbols.spacing[name] ?: 0f)
                 }
                 "\\" -> return TexNode.Sp(0.2f) // 换行命令：v1 视作空隙
                 "%", "$", "#", "_" -> return TexNode.Sym(name, italic = false)
@@ -455,8 +405,13 @@ internal object TexParser {
                 else -> {
                     val hit = SYMBOLS[name]
                     if (hit != null) return TexNode.Sym(hit.first, hit.second)
-                    // 未知命令：原样显示（降级不崩溃）
-                    return TexNode.Sym("\\" + name, italic = false)
+                    // 文本模式命令（\textbf / \emph / \mbox …；M6.0）：内容按原文直立渲染
+                    if (name in TexSymbols.textCommands) {
+                        return TexNode.Sym(toPlainText(parseArg()), italic = false)
+                    }
+                    // 未知命令：**丢掉反斜杠**只显示命令名。
+                    // 旧版保留 "\cmd" 原样输出——这正是屏幕上冒出 \tag / \alpha 的元凶。
+                    return TexNode.Sym(name, italic = false)
                 }
             }
         }
@@ -485,6 +440,10 @@ internal object TexParser {
             }
             return sb.toString()
         }
+
+        /** 原始 TeX 片段 → 纯文本（供 \tag / \eqref 之类的短标注；交给行内 Unicode 转换器） */
+        private fun inlineTexToPlain(raw: String): String =
+            if (raw.isBlank()) "" else TexUnicode.toUnicode(raw).trim()
 
         /** \big 系（M5.8）：读取紧随的定界符生成 [TexNode.SizedDelim]；非常规定界符时不消费、降级为空 */
         private fun sizedDelim(heightEm: Float): TexNode {
@@ -573,6 +532,35 @@ internal object TexParser {
     private fun italicChar(c: Char): Boolean =
         c in 'a'..'z' || c in 'α'..'ω' || c == 'ϑ' || c == 'ϕ' || c == 'ϖ' || c == 'ς'
 
+    /**
+     * 字体样式命令落到 Unicode 数学字母（M6.0）：
+     * \mathbb{R} → ℝ、\mathcal{L} → ℒ、\mathfrak{g} → 𝔤、\mathbf{A} → 𝐀、\mathit{x} → 𝑥。
+     * 只改字形不改结构（分数 / 上下标 / 环境内部递归处理），未覆盖字符原样保留。
+     */
+    private fun styleApply(style: String, n: TexNode): TexNode = when (n) {
+        is TexNode.Sym -> {
+            val mapped = n.text.map { TexSymbols.styleChar(style, it, n.italic) }.joinToString("")
+            TexNode.Sym(mapped, italic = false)
+        }
+        is TexNode.Group -> TexNode.Group(n.nodes.map { styleApply(style, it) })
+        is TexNode.Frac -> TexNode.Frac(styleApply(style, n.num), styleApply(style, n.den))
+        is TexNode.Sqrt -> TexNode.Sqrt(styleApply(style, n.body), n.index?.let { styleApply(style, it) })
+        is TexNode.Scripted -> TexNode.Scripted(
+            styleApply(style, n.base),
+            n.sup?.let { styleApply(style, it) },
+            n.sub?.let { styleApply(style, it) },
+        )
+        is TexNode.Fence -> TexNode.Fence(n.open, n.close, styleApply(style, n.body))
+        is TexNode.Accent -> TexNode.Accent(n.mark, styleApply(style, n.body))
+        is TexNode.Boxed -> TexNode.Boxed(styleApply(style, n.body))
+        is TexNode.Stacked -> TexNode.Stacked(
+            styleApply(style, n.base),
+            n.top?.let { styleApply(style, it) },
+            n.bottom?.let { styleApply(style, it) },
+        )
+        else -> n
+    }
+
     private fun toPlainText(n: TexNode): String = when (n) {
         is TexNode.Sym -> n.text
         is TexNode.Group -> n.nodes.joinToString("") { toPlainText(it) }
@@ -585,6 +573,7 @@ internal object TexParser {
         is TexNode.Boxed -> toPlainText(n.body)
         is TexNode.Stacked -> toPlainText(n.base)
         is TexNode.SizedDelim -> n.text
+        is TexNode.Tag -> if (n.paren) "(${n.text})" else n.text
         else -> ""
     }
 }
@@ -607,6 +596,8 @@ internal class TexContext(
     val baseSp: Float,
     val color: Color,
     val density: Density,
+    /** 公式字体链（M5.9）：内置 NotoSansMath + NotoSans，规避系统字体缺字形导致的空方框 */
+    val fontFamily: FontFamily = MathFontFamily,
 ) {
     fun px(scale: Float): Float = with(density) { (baseSp * scale).sp.toPx() }
 }
@@ -626,14 +617,35 @@ internal object TexLayout {
         is TexNode.Boxed -> measureBoxed(node, ctx, scale)
         is TexNode.Stacked -> measureStacked(node, ctx, scale)
         is TexNode.SizedDelim -> measureSizedDelim(node, ctx, scale)
+        is TexNode.Tag -> measureTag(node, ctx, scale)
         is TexNode.Sp -> TexBox(node.em * ctx.px(scale), 0f, 0f) { _, _, _ -> }
+    }
+
+    /**
+     * 公式编号布局（M6.0 \\tag）：前面留 1.2em 空隙，编号用 0.85 倍字号直立，
+     * 与公式同一基线。不追求页右对齐——公式块本身可横向滚动，右挂足够易读。
+     */
+    private fun measureTag(n: TexNode.Tag, ctx: TexContext, scale: Float): TexBox {
+        val text = if (n.paren) "(${n.text})" else n.text
+        if (text.isEmpty()) {
+            return TexBox(ctx.px(scale) * 1.2f, 0f, 0f) { _, _, _ -> }
+        }
+        val gap = ctx.px(scale) * 1.2f
+        val tagScale = scale * 0.85f
+        val l = layout(text, ctx, tagScale, false)
+        val w = l.size.width.toFloat()
+        val h = l.size.height.toFloat()
+        val a = l.firstBaseline
+        return TexBox(gap + w, a, (h - a).coerceAtLeast(0f)) { scope, x, baseline ->
+            scope.drawText(l, topLeft = Offset(x + gap, baseline - a))
+        }
     }
 
     private fun layout(text: String, ctx: TexContext, scale: Float, italic: Boolean): TextLayoutResult {
         val style = TextStyle(
             fontSize = (ctx.baseSp * scale).sp,
             color = ctx.color,
-            fontFamily = FontFamily.Serif,
+            fontFamily = ctx.fontFamily,
             fontStyle = if (italic) FontStyle.Italic else FontStyle.Normal,
         )
         return ctx.measurer.measure(AnnotatedString(text), style)
@@ -977,9 +989,10 @@ internal object TexRender {
         measurer: TextMeasurer,
         color: Color,
         density: Density,
+        fontFamily: FontFamily = MathFontFamily,
     ): TexBox? = try {
         val node = TexParser.parse(tex)
-        TexLayout.measure(node, TexContext(measurer, baseSp, color, density), 1f)
+        TexLayout.measure(node, TexContext(measurer, baseSp, color, density, fontFamily), 1f)
     } catch (t: Throwable) {
         null
     }

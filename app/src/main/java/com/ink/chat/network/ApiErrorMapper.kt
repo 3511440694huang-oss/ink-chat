@@ -22,8 +22,21 @@ object ApiErrorMapper {
         else -> HumanError("请求失败（$code）。", ErrorAction.RETRY)
     }
 
-    fun fromIo(e: IOException): HumanError =
-        HumanError("连接失败：无法访问 api.deepseek.com", ErrorAction.RETRY)
+    fun fromIo(e: IOException): HumanError = when (e) {
+        is java.net.SocketTimeoutException -> {
+            // 连接握手超时 vs 读取（响应）超时（M5.9）
+            if (e.message?.contains("connect", ignoreCase = true) == true) {
+                HumanError("连接超时：请检查网络后重试。", ErrorAction.RETRY)
+            } else {
+                HumanError("响应超时：服务器长时间未返回数据，请重试。", ErrorAction.RETRY)
+            }
+        }
+        is java.net.UnknownHostException ->
+            HumanError("网络不可用或域名解析失败，请检查网络。", ErrorAction.RETRY)
+        is java.net.ConnectException ->
+            HumanError("连接失败：无法连接 api.deepseek.com。", ErrorAction.RETRY)
+        else -> HumanError("连接失败：无法访问 api.deepseek.com", ErrorAction.RETRY)
+    }
 
     fun fromParse(): HumanError = HumanError("响应解析失败。", ErrorAction.RETRY)
 
