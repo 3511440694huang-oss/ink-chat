@@ -125,3 +125,16 @@ data class ConversationUsage(
             return if (base <= 0) null else (cacheHitTokens * 100.0 / base).roundToInt()
         }
 }
+
+/**
+ * 生成阶段（UI 分相提示用，M6.2）。
+ *
+ * 旧界面只会说「正在思考…已等待 N 秒」：模型其实还没连上、或者连上了但一个字都没吐，
+ * 用户分不清该等还是该停。现在把阶段摊开：
+ * - [CONNECTING] 连接中（还没拿到响应头）；
+ * - [WAITING_FIRST] 已连上、等待首个字/思维链；
+ * - [STREAMING] 正在接收内容（此时等待行一般已被正文替代）。
+ *
+ * 阶段只在推进时变化，不随每个 SSE 心跳刷新——墨水屏不做连续刷新。
+ */
+enum class GenerationStage { IDLE, CONNECTING, WAITING_FIRST, STREAMING }

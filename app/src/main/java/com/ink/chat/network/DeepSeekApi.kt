@@ -49,6 +49,9 @@ class DeepSeekApi(
         /** 流式空闲超时（秒，M5.9）：两次数据到达间隔上限；旧行为 readTimeout(0) 会无限等待 */
         private const val STREAM_IDLE_TIMEOUT_SECONDS = 90L
 
+        /** 流式连接心跳（秒，M6.2）：HTTP/2 半开连接探测，配合看门狗收尾 */
+        private const val STREAM_PING_SECONDS = 20L
+
         /** 联网来源随正文附加上限（M5.7：引用块版式；去重后取前 N 条） */
         private const val MAX_SOURCES = 5
     }
@@ -81,6 +84,8 @@ class DeepSeekApi(
         val cacheMissTokens: Int? = null,
         val thinkMs: Long? = null,
         val parseFailed: Boolean = false,
+        /** 服务端返回体片段（M6.2：把「模型不支持图片」这类错误翻译成人话） */
+        val detail: String? = null,
         val ioError: IOException? = null,
     )
 
@@ -95,7 +100,14 @@ class DeepSeekApi(
 
     /**
      * 普通对话（§4.5 装配规则）。
+     * @param baseUrl 供应商端点（0.9.7；内置 = [BASE_URL]，自定义 = ModelProvider.baseUrl，已去尾斜杠）
+     * @param officialThinking 是否发送官方 `thinking` 开关（0.9.7；仅内置供应商）
+     * @param supportsReasoning 自定义供应商是否接受 `reasoning_effort`（0.9.7；内置忽略该参数）
+     * @param extraHeaders 供应商额外请求头（0.9.8；OpenCode 的 x-opencode-session / User-Agent）
      * @param onBatch 流式批量回调（content 全文, reasoning 全文）——注意在 IO 协程中调用
+     * @param onPhase 阶段回调（连接 → 等待首字 → 接收中；M6.2，用于 UI 分相提示）
+     * @param onSignal 收到任意数据字节（含 SSE 心跳/注释行）时回调——[GenerationTracker] 续命用
+     * @param deadlineAt 整轮截止时间（毫秒时间戳；重试共享同一预算，M6.2）
      */
     suspend fun chatCompletions(
         apiKey: String,
@@ -104,14 +116,26 @@ class DeepSeekApi(
         stream: Boolean,
         thinkingEnabled: Boolean,
         effort: String?,
+        baseUrl: String = BASE_URL,
+        officialThinking: Boolean = true,
+        supportsReasoning: Boolean = false,
+        extraHeaders: Map<String, String> = emptyMap(),
         onBatch: (suspend (content: String, reasoning: String) -> Unit)? = null,
+        onPhase: ((StreamPhase) -> Unit)? = null,
+        onSignal: (() -> Unit)? = null,
+        deadlineAt: Long = System.currentTimeMillis() + StreamTimeouts.TOTAL_MS,
     ): ApiOutcome = withContext(Dispatchers.IO) {
         acquireRate()
         var attempt = 0
         while (true) {
             attempt++
+            onPhase?.invoke(StreamPhase.CONNECTING)
             val raw = try {
-                doChat(apiKey, model, messages, stream, thinkingEnabled, effort, onBatch)
+                doChat(
+                    apiKey, model, messages, stream, thinkingEnabled, effort,
+                    baseUrl, officialThinking, supportsReasoning, extraHeaders,
+                    onBatch, onPhase, onSignal, deadlineAt,
+                )
             } catch (e: IOException) {
                 RawResult(ioError = e)
             }
@@ -121,9 +145,11 @@ class DeepSeekApi(
             }
             // M5.9：已有半截内容不重试（避免丢弃已收内容并从头重复生成）；超时类错误最多重试 1 次
             val hasContent = raw.content.isNotEmpty() || raw.reasoning.isNotEmpty()
-            val isTimeout = raw.ioError is SocketTimeoutException
+            val isTimeout = raw.ioError?.isTimeoutIo() == true
             val plan = RetryPolicy.plan(attempt, raw.code, raw.retryAfterMs)
-            if (RetryPolicy.shouldRetry(plan, hasContent, isTimeout, attempt)) {
+            // M6.2：重试也要吃整轮预算——退避后已超时就别再等了，直接把失败交出去
+            val retryFitsBudget = System.currentTimeMillis() + plan.delayMs < deadlineAt
+            if (retryFitsBudget && RetryPolicy.shouldRetry(plan, hasContent, isTimeout, attempt)) {
                 delay(plan.delayMs)
                 continue
             }
@@ -138,6 +164,7 @@ class DeepSeekApi(
      * 改走 Anthropic 兼容端点 POST /anthropic/v1/messages + 服务端 web_search_20250305；非流式）。
      * - 工具声明 {"type":"web_search_20250305","name":"web_search","max_uses":5}，服务端执行；
      * - 回应 content[] 含 text / server_tool_use / web_search_tool_result 块，来源随正文附加；
+     * - 请求体与 0.9.6 保持一致（0.9.7 不为联网分支新增未经验证的 thinking / effort 字段）；
      * - 重试 / 中止策略与 chatCompletions 一致。
      */
     suspend fun anthropicMessages(
@@ -160,7 +187,7 @@ class DeepSeekApi(
             }
             // M5.9：同 chat 路径——半截不重试；超时最多重试 1 次
             val hasContent = raw.content.isNotEmpty() || raw.reasoning.isNotEmpty()
-            val isTimeout = raw.ioError is SocketTimeoutException
+            val isTimeout = raw.ioError?.isTimeoutIo() == true
             val plan = RetryPolicy.plan(attempt, raw.code, raw.retryAfterMs)
             if (RetryPolicy.shouldRetry(plan, hasContent, isTimeout, attempt)) {
                 delay(plan.delayMs)
@@ -234,12 +261,13 @@ class DeepSeekApi(
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    Log.w("ink-http", "← POST /anthropic/v1/messages ${resp.code} | " + (resp.body?.string() ?: "").take(2000))
+                    val detail = resp.body?.string()?.take(2000) ?: ""
+                    Log.w("ink-http", "← POST /anthropic/v1/messages ${resp.code} | " + detail)
                     val retryAfterMs = resp.header("Retry-After")?.let { h ->
                         h.toLongOrNull()?.times(1000)
                             ?: h.toDoubleOrNull()?.times(1000)?.toLong()
                     }
-                    return RawResult(code = resp.code, retryAfterMs = retryAfterMs)
+                    return RawResult(code = resp.code, retryAfterMs = retryAfterMs, detail = detail)
                 }
                 val respBody = resp.body?.string() ?: ""
                 Log.w("ink-http", "← POST /anthropic/v1/messages 200 | " + respBody.take(4000))
@@ -276,11 +304,16 @@ class DeepSeekApi(
         }
     }
 
-    /** 模型列表（A.7；ID 含 deepseek 即纳入，避免 ID 变更导致下拉为空） */
-    suspend fun listModels(apiKey: String): List<String>? = withContext(Dispatchers.IO) {
+    /** 模型列表（A.7；官方 ID 含 deepseek 即纳入，避免 ID 变更导致下拉为空；
+     *  自定义供应商 filterDeepSeek=false，原样返回 /models 的 data[].id） */
+    suspend fun listModels(
+        apiKey: String,
+        baseUrl: String = BASE_URL,
+        filterDeepSeek: Boolean = true,
+    ): List<String>? = withContext(Dispatchers.IO) {
         try {
             val req = Request.Builder()
-                .url("$BASE_URL/models")
+                .url("${baseUrl.trimEnd('/')}/models")
                 .header("Authorization", "Bearer $apiKey")
                 .get()
                 .build()
@@ -289,7 +322,7 @@ class DeepSeekApi(
                 val obj = JsonParser.parseString(resp.body?.string() ?: return@withContext null).asJsonObject
                 obj.getAsJsonArray("data")
                     ?.mapNotNull { it.asJsonObject.get("id")?.asString }
-                    ?.filter { it.contains("deepseek", ignoreCase = true) }
+                    ?.filter { !filterDeepSeek || it.contains("deepseek", ignoreCase = true) }
                     ?: emptyList()
             }
         } catch (t: Throwable) {
@@ -341,39 +374,45 @@ class DeepSeekApi(
         stream: Boolean,
         thinkingEnabled: Boolean,
         effort: String?,
+        baseUrl: String,
+        officialThinking: Boolean,
+        supportsReasoning: Boolean,
+        extraHeaders: Map<String, String>,
         onBatch: (suspend (String, String) -> Unit)?,
+        onPhase: ((StreamPhase) -> Unit)?,
+        onSignal: (() -> Unit)?,
+        deadlineAt: Long,
     ): RawResult {
-        val body = JsonObject().apply {
-            addProperty("model", model)
-            add("messages", JsonArray().apply { messages.forEach { add(it) } })
-            addProperty("stream", stream)
-            if (stream) {
-                // 流式：显式要求末段携带 usage（含缓存命中/未命中；OpenAI 兼容字段）
-                add("stream_options", JsonObject().apply { addProperty("include_usage", true) })
-            }
-            // 思考模式开关与强度（A.2；思考模式不支持 temperature 系参数，一律不传）
-            add(
-                "thinking",
-                JsonObject().apply {
-                    addProperty("type", if (thinkingEnabled) "enabled" else "disabled")
-                }
-            )
-            if (thinkingEnabled && !effort.isNullOrBlank()) addProperty("reasoning_effort", effort)
-        }
+        // 请求体装配抽为纯函数（0.9.7；见 ChatRequestBuilder——按供应商能力决定 thinking / reasoning_effort）
+        val body = ChatRequestBuilder.build(
+            model = model,
+            messages = messages,
+            stream = stream,
+            thinkingEnabled = thinkingEnabled,
+            effort = effort,
+            officialThinking = officialThinking,
+            supportsReasoning = supportsReasoning,
+        )
+        val chatUrl = "${baseUrl.trimEnd('/')}/chat/completions"
 
-        val req = Request.Builder()
-            .url("$BASE_URL/chat/completions")
+        val reqBuilder = Request.Builder()
+            .url(chatUrl)
             .header("Authorization", "Bearer $apiKey")
             .header("Content-Type", "application/json")
-            .post(body.toString().toRequestBody(JSON))
-            .build()
+        // 0.9.8：OpenCode 等网关要求客户端自报 UA + 每会话稳定 x-opencode-session；
+        // 非 OpenCode 供应 extraHeaders 为空，不会把会话头发给别家。
+        extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+        val req = reqBuilder.post(body.toString().toRequestBody(JSON)).build()
 
         // M5.9：流式 = 90s 空闲超时（两次数据到达间隔上限），链路假死时主动断开并按策略重试；
         // 旧行为 readTimeout(0) 会无限等待 → 表现为「AI 无响应」。
+        // M6.2：再加 20s pingInterval（HTTP/2 半开连接探测）与看门狗三道闸（首包/静默/整轮）——
+        // 服务端只吐 SSE 心跳却不给内容时，readTimeout 永远不触发，看门狗负责收尾。
         // 流式总时长可能很长：显式清零 callTimeout（避免继承基座 240s 掐断长回答）。
         val client = if (stream) {
             okHttpClient.newBuilder()
                 .readTimeout(STREAM_IDLE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .pingInterval(STREAM_PING_SECONDS, TimeUnit.SECONDS)
                 .callTimeout(0, TimeUnit.MILLISECONDS)
                 .build()
         } else {
@@ -381,6 +420,8 @@ class DeepSeekApi(
         }
 
         val requestStartAt = SystemClock.elapsedRealtime()
+        val startedAtMs = System.currentTimeMillis()
+        val clock = StreamClock(startedAtMs)
         val call = client.newCall(req)
         // 中止杆：当前协程被取消时立即打断阻塞中的网络 IO。
         // 子协程监听取消信号（awaitCancellation），在 finally 中 call.cancel()；
@@ -392,20 +433,45 @@ class DeepSeekApi(
                 call.cancel()
             }
         }
+        // 看门狗（M6.2）：首包 45s / 静默 45s / 整轮 deadlineAt —— 任一触发就打断 IO，
+        // 由 parseStream 的 catch 把 StreamTimeoutException 带出来（不再无限转圈）。
+        val watchdog = CoroutineScope(coroutineContext).launch(start = CoroutineStart.DEFAULT) {
+            while (true) {
+                delay(StreamTimeouts.TICK_MS)
+                val v = StreamWatchdog.verdict(
+                    now = System.currentTimeMillis(),
+                    startedAt = startedAtMs,
+                    firstSignalAt = clock.firstSignalAt,
+                    lastSignalAt = clock.lastSignalAt,
+                    deadlineAt = deadlineAt,
+                )
+                if (v != null) {
+                    clock.timeoutKind = v
+                    call.cancel()
+                    return@launch
+                }
+            }
+        }
         try {
+            Log.w("ink-http", "→ POST $chatUrl | " + body.toString().take(1200))
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    Log.w("ink-http", "← POST /chat/completions ${resp.code} | " + (resp.body?.string() ?: "").take(2000))
+                    val detail = resp.body?.string()?.take(2000) ?: ""
+                    Log.w("ink-http", "← POST $chatUrl ${resp.code} | $detail")
                     val retryAfterMs = resp.header("Retry-After")?.let { h ->
                         h.toLongOrNull()?.times(1000)
                             ?: h.toDoubleOrNull()?.times(1000)?.toLong()
                     }
-                    return RawResult(code = resp.code, retryAfterMs = retryAfterMs)
+                    return RawResult(code = resp.code, retryAfterMs = retryAfterMs, detail = detail)
                 }
+                // 响应头到达 = 已连上，进入「等待首字」；之后只要没有新字节，静默闸开始计时
+                clock.touch()
+                onSignal?.invoke()
+                onPhase?.invoke(StreamPhase.WAITING_FIRST)
                 return if (stream) {
                     val reader = resp.body?.charStream()?.buffered()
                         ?: return RawResult(code = 200, parseFailed = true)
-                    parseStream(reader, onBatch, requestStartAt)
+                    parseStream(reader, onBatch, requestStartAt, clock, onPhase, onSignal)
                 } else {
                     parseNonStream(resp.body?.string() ?: "")
                 }
@@ -414,6 +480,7 @@ class DeepSeekApi(
             return RawResult(code = 200, parseFailed = true)
         } finally {
             cancelWatcher.cancel()
+            watchdog.cancel()
         }
     }
 
@@ -505,6 +572,9 @@ class DeepSeekApi(
         reader: BufferedReader,
         onBatch: (suspend (String, String) -> Unit)?,
         requestStartAt: Long,
+        clock: StreamClock,
+        onPhase: ((StreamPhase) -> Unit)?,
+        onSignal: (() -> Unit)?,
     ): RawResult {
         val content = StringBuilder()
         val reasoning = StringBuilder()
@@ -516,7 +586,17 @@ class DeepSeekApi(
         var lastEmit = 0
         try {
             for (line in reader.lineSequence()) {
+                // 任意非空行（含 `: keep-alive` 注释、空 data 帧）都算活动：给看门狗续命。
+                // 注意：续命不等于有内容——只有解析出正文/思维链才把阶段推到 STREAMING。
+                if (line.isNotEmpty()) {
+                    clock.touch()
+                    onSignal?.invoke()
+                }
                 val chunk = StreamParser.parseSseLine(line) ?: continue
+                if (!chunk.content.isNullOrEmpty() || !chunk.reasoning.isNullOrEmpty()) {
+                    clock.markStreaming()
+                    onPhase?.invoke(StreamPhase.STREAMING)
+                }
                 chunk.content?.let {
                     if (it.isNotEmpty() && firstContentAt == null) {
                         firstContentAt = SystemClock.elapsedRealtime()
@@ -540,7 +620,9 @@ class DeepSeekApi(
                 }
             }
         } catch (e: IOException) {
-            // 流中断（含用户中止）：保留已收内容，按失败处理（内容不丢）
+            // 流中断（含用户中止 / 看门狗打断）：保留已收内容，按失败处理（内容不丢）。
+            // 若是看门狗触发，把原因换成可诊断的 StreamTimeoutException（决定用户文案）。
+            val timeout = clock.timeoutKind
             return RawResult(
                 code = 200,
                 content = content.toString(),
@@ -550,7 +632,7 @@ class DeepSeekApi(
                 cacheHitTokens = cacheHitTokens,
                 cacheMissTokens = cacheMissTokens,
                 thinkMs = thinkDuration(firstContentAt, reasoning, requestStartAt),
-                ioError = e,
+                ioError = if (timeout != null) StreamTimeoutException(timeout) else e,
             )
         }
         onBatch?.invoke(content.toString(), reasoning.toString())
@@ -578,7 +660,7 @@ class DeepSeekApi(
             human = ApiErrorMapper.fromIo(raw.ioError),
         )
         raw.parseFailed -> ApiOutcome(human = ApiErrorMapper.fromParse())
-        raw.code != 200 -> ApiOutcome(human = ApiErrorMapper.fromHttp(raw.code ?: 0))
+        raw.code != 200 -> ApiOutcome(human = ApiErrorMapper.fromHttp(raw.code ?: 0, raw.detail))
         else -> {
             // 缓存未命中缺省推导：命中已知而未命中未知时 = 输入 − 命中（兼容端点/旧响应兜底）
             val miss = raw.cacheMissTokens

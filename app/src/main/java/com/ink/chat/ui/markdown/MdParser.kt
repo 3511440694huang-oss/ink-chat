@@ -8,6 +8,9 @@ package com.ink.chat.ui.markdown
  */
 object MdParser {
 
+    /** 公式围栏语言：```math / ```latex / ```tex 产出 [MdBlock.MathBlock]（0.9.5） */
+    private val MATH_FENCES = setOf("math", "latex", "tex")
+
     fun parse(content: String): List<MdBlock> {
         val lines = content.split('\n').toMutableList()
         val blocks = mutableListOf<MdBlock>()
@@ -27,30 +30,46 @@ object MdParser {
                         i++
                     }
                     if (i < lines.size) i++ // 吃掉闭合行
-                    blocks += MdBlock.CodeBlock(lang, sb.toString().trimEnd('\n'))
+                    val body = sb.toString().trimEnd('\n')
+                    // 0.9.5：```math / ```latex / ```tex 是公式围栏，不是代码块。
+                    // 旧版被代码块分支无条件吃掉 → 渲染器只有「复制」，没有「看图像」入口（审计 P1-3/G3）。
+                    val lang0 = lang.substringBefore(' ').trim().lowercase()
+                    if (lang0 in MATH_FENCES) {
+                        val tex = body.trim()
+                        if (tex.isNotEmpty()) blocks += MdBlock.MathBlock(tex)
+                    } else {
+                        blocks += MdBlock.CodeBlock(lang, body)
+                    }
                 }
 
                 // 块级公式（$$ 独占一行 / 单行 $$…$$）
                 trimmed == "$$" -> {
                     val sb = StringBuilder()
                     i++
-                    while (i < lines.size && lines[i].trim() != "$$") {
+                    while (i < lines.size && !lines[i].contains("$$")) {
                         sb.append(lines[i]).append('\n')
                         i++
                     }
-                    if (i < lines.size) i++
+                    if (i < lines.size) {
+                        val cl = lines[i]
+                        sb.append(cl.substringBefore("$$"))
+                        val after = cl.substringAfter("$$")
+                        // 0.9.5：$$ 关闭行尾随内容不丢弃——回填继续解析（镜像 \[ 分支 M5.8 逻辑）。
+                        // 旧版严格等值判定，`$$ 所以…` 整行被吞进 tex，analyze 必失败 → 入口消失（审计 P1-1/R1）。
+                        if (after.isNotBlank()) lines[i] = after else i++
+                    }
                     val tex = sb.toString().trim()
                     if (tex.isNotEmpty()) blocks += MdBlock.MathBlock(tex)
                 }
 
-                trimmed.startsWith("$$") && trimmed.endsWith("$$") && trimmed.length > 4 -> {
+                // 单行 $$…$$（内部不得再出现 $$：一行两组时只剥外层会残留脏符号 → 退回段落，R2）
+                isSingleLineDollar(trimmed) -> {
                     blocks += MdBlock.MathBlock(trimmed.removeSurrounding("$$").trim())
                     i++
                 }
 
                 // 块级公式（\[ 独占一行 / 单行 \[…\]；与 $$ 等价，DeepSeek 常用写法）
-                trimmed == "\\[" ||
-                    (trimmed.startsWith("\\[") && trimmed.endsWith("\\]") && trimmed.length > 3) -> {
+                trimmed == "\\[" || isSingleLineBracket(trimmed) -> {
                     if (trimmed != "\\[") {
                         val tex = trimmed.removeSurrounding("\\[", "\\]").trim()
                         if (tex.isNotEmpty()) blocks += MdBlock.MathBlock(tex)
@@ -403,12 +422,28 @@ object MdParser {
         return (w / 2).coerceIn(0, 3)
     }
 
+    /**
+     * 单行 `$$…$$`：首尾都是 `$$` 且**内部不再含** `$$`。
+     * 一行两组（`$$a=x$$ 和 $$b=x^2$$`）时 `removeSurrounding` 只剥外层，tex 里会残留 `$$`
+     * → analyze 必失败、入口消失。这类写法退回段落，交给行内 `$$` 分支处理（0.9.5 / 审计 R2）。
+     */
+    private fun isSingleLineDollar(t: String): Boolean {
+        if (t.length <= 4 || !t.startsWith("$$") || !t.endsWith("$$")) return false
+        return !t.substring(2, t.length - 2).contains("$$")
+    }
+
+    /** 单行 `\[…\]`：与 [isSingleLineDollar] 同理，内部再含 `\]` 时退回段落，避免脏 tex。 */
+    private fun isSingleLineBracket(t: String): Boolean {
+        if (t.length <= 3 || !t.startsWith("\\[") || !t.endsWith("\\]")) return false
+        return !t.substring(2, t.length - 2).contains("\\]")
+    }
+
     /** 某行是否为块级起始（用于段落收集时截断） */
     private fun isBlockStart(lines: List<String>, i: Int): Boolean {
         val t = lines[i].trim()
         return t.startsWith("```") || t.startsWith("~~~") ||
-            t == "$$" || (t.startsWith("$$") && t.endsWith("$$") && t.length > 4) ||
-            t == "\\[" || (t.startsWith("\\[") && t.endsWith("\\]") && t.length > 3) ||
+            t == "$$" || isSingleLineDollar(t) ||
+            t == "\\[" || isSingleLineBracket(t) ||
             t.startsWith("\\begin{") ||
             isDivider(t) || headingLevel(t) != null || t.startsWith(">") ||
             bulletBody(lines[i]) != null || orderedBody(lines[i]) != null ||

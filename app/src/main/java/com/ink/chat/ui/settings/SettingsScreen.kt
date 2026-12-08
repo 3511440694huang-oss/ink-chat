@@ -32,11 +32,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ink.chat.BuildConfig
 import com.ink.chat.data.backup.BackupManager
 import com.ink.chat.data.fonts.FontManager
 import com.ink.chat.data.transfer.TransferCodec
+import com.ink.chat.domain.model.ModelProvider
 import com.ink.chat.domain.model.ThinkLevel
 import com.ink.chat.ui.components.InkConfirmDialog
 import com.ink.chat.ui.components.InkDialog
@@ -64,6 +67,7 @@ import java.util.Locale
 fun SettingsScreen(
     onBack: () -> Unit,
     onOpenBalance: () -> Unit,
+    onOpenDiagnostics: () -> Unit = {},
     vm: SettingsViewModel = koinViewModel(),
 ) {
     val settings by vm.settings.collectAsState()
@@ -75,6 +79,13 @@ fun SettingsScreen(
     val prompts by vm.prompts.collectAsState()
     val fonts by vm.fonts.collectAsState()
     val rebootNeeded by vm.rebootNeeded.collectAsState()
+    val dataProgress by vm.dataProgress.collectAsState()
+    // 模型供应商（0.9.7）
+    val providers by vm.providers.collectAsState()
+    val activeProvider by vm.activeProvider.collectAsState()
+    val activeProviderId by vm.activeProviderId.collectAsState()
+    val providerBusy by vm.providerBusy.collectAsState()
+    val providerKeyHints by vm.providerKeyHints.collectAsState()
 
     var showApiKeyDialog by remember { mutableStateOf(false) }
     var showModelDialog by remember { mutableStateOf(false) }
@@ -85,8 +96,16 @@ fun SettingsScreen(
     var showPromptEdit by remember { mutableStateOf(false) }
     var showPrompts by remember { mutableStateOf(false) }
     var showFontDialog by remember { mutableStateOf(false) }
-    var showBackupDialog by remember { mutableStateOf(false) }
     var pendingRestoreUri by remember { mutableStateOf<Uri?>(null) }
+    // 供应商：管理列表 / 编辑（editingProvider = null 表示新增）/ 待删确认
+    var showProviderDialog by remember { mutableStateOf(false) }
+    var showProviderEdit by remember { mutableStateOf(false) }
+    var editingProvider by remember { mutableStateOf<ModelProvider?>(null) }
+    var pendingDeleteProvider by remember { mutableStateOf<ModelProvider?>(null) }
+
+    // 官方 / 自定义判定：列表未加载时按官方兜底（默认供应商仍是 DeepSeek）
+    val isOfficial = activeProvider?.isBuiltin ?: true
+    val providerName = activeProvider?.name ?: ModelProvider.BUILTIN_NAME
 
     val appContext = LocalContext.current.applicationContext
     val importLauncher = rememberLauncherForActivityResult(
@@ -105,12 +124,7 @@ fun SettingsScreen(
     ) { uri ->
         if (uri != null) vm.importFont(appContext, uri)
     }
-    // 备份导出（ZIP）/恢复选择
-    val backupExportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/zip")
-    ) { uri ->
-        if (uri != null) vm.exportBackup(appContext.contentResolver, uri)
-    }
+    // 备份恢复：选择 ZIP 后走二次确认
     val backupImportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -147,21 +161,34 @@ fun SettingsScreen(
                 .padding(horizontal = Ink.PadPage, vertical = Ink.PadTight)
         ) {
             SectionTitle("账户")
-            SettingRow("API Key", keyHint) { showApiKeyDialog = true }
-            SettingRow("余额", balanceText) { onOpenBalance() }
-            SettingRow("模型", settings.model) { showModelDialog = true }
+            // 0.9.7：供应商是第一层（官方 / 自定义），Key、余额、模型都随它变化
+            SettingRow("模型供应商", providerName) { showProviderDialog = true }
+            SettingRow("API Key", if (isOfficial) keyHint else "官方 · $keyHint") {
+                showApiKeyDialog = true
+            }
+            SettingRow("余额", if (isOfficial) balanceText else "$balanceText · 官方") {
+                onOpenBalance()
+            }
+            SettingRow("模型", modelRowValue(models, settings.model)) { showModelDialog = true }
 
             SectionTitle("对话默认值")
             val tl = vm.thinkLevelOf(settings)
             SettingRow(
                 "思考强度",
-                if (tl == ThinkLevel.LOW) tl.label + "（默认）" else tl.label
+                thinkRowValue(tl, isOfficial, activeProvider?.supportsReasoning ?: true)
             ) { showThinkDialog = true }
             SettingRow("流式输出", if (settings.stream) "开" else "关（推荐）") {
                 vm.setStream(!settings.stream)
             }
-            SettingRow("联网搜索", if (settings.webSearch) "开" else "关（默认）") {
-                vm.setWebSearch(!settings.webSearch)
+            if (isOfficial) {
+                SettingRow("联网搜索", if (settings.webSearch) "开" else "关（默认）") {
+                    vm.setWebSearch(!settings.webSearch)
+                }
+            } else {
+                // 自定义供应商只走 OpenAI 兼容 chat/completions，联网搜索不生效
+                SettingRow("联网搜索", "仅官方") {
+                    vm.notify("联网搜索仅 DeepSeek 官方供应商可用，当前供应商不生效。")
+                }
             }
             SettingRow(
                 "系统提示词",
@@ -186,8 +213,12 @@ fun SettingsScreen(
             SectionTitle("数据")
             SettingRow("导入对话") { importLauncher.launch(arrayOf("*/*")) }
             SettingRow("导出全部") { exportAllLauncher.launch(TransferCodec.exportFileName(null)) }
-            SettingRow("备份 / 恢复", "完整备份 · ZIP") { showBackupDialog = true }
+            SettingRow("备份到下载目录", dataProgress ?: "一键 · ZIP") { vm.backupToDownloads() }
+            SettingRow("从备份恢复", "选择 ZIP") { backupImportLauncher.launch(arrayOf("*/*")) }
             SettingRow("存储占用", storageText) { vm.refreshStorage(appContext) }
+
+            SectionTitle("诊断")
+            SettingRow("崩溃与异常日志", "查看 / 复制") { onOpenDiagnostics() }
 
             SectionTitle("关于")
             SettingRow("版本", BuildConfig.VERSION_NAME) { vm.notify("静墨 · DeepSeek 墨水屏客户端") }
@@ -211,17 +242,93 @@ fun SettingsScreen(
         )
     }
 
-    // —— 模型选择（M4：/models 动态列表 + 内置兜底）——
+    // —— 模型选择（0.9.7：当前供应商的模型；空列表提示先拉取）——
     if (showModelDialog) {
-        InkSelectDialog(
-            title = "模型",
-            options = models,
-            selectedIndex = models.indexOf(settings.model).coerceAtLeast(0),
-            onSelect = { index ->
-                vm.setModel(models[index])
+        ProviderModelDialog(
+            providerName = providerName,
+            models = models,
+            selected = settings.model,
+            busy = providerBusy,
+            onPick = { m ->
+                vm.setModel(m)
                 showModelDialog = false
             },
+            onRefresh = { vm.refreshModelsFor(null) },
             onDismiss = { showModelDialog = false }
+        )
+    }
+
+    // —— 供应商管理（0.9.7）——
+    if (showProviderDialog) {
+        ProviderManagerDialog(
+            providers = providers,
+            // id 失效时以 repo 回退后的真实供应商为准，避免列表无高亮
+            activeId = activeProvider?.id ?: activeProviderId,
+            busy = providerBusy,
+            onSelect = { vm.selectProvider(it) },
+            onEdit = { p ->
+                editingProvider = p
+                showProviderDialog = false
+                showProviderEdit = true
+            },
+            onDelete = { p ->
+                // 删除前二次确认（会连带删掉已保存的 Key）；回到设置页主界面确认
+                showProviderDialog = false
+                pendingDeleteProvider = p
+            },
+            onAdd = {
+                editingProvider = null
+                showProviderDialog = false
+                showProviderEdit = true
+            },
+            onRefreshModels = { vm.refreshModelsFor(null) },
+            onDismiss = { showProviderDialog = false }
+        )
+    }
+
+    // —— 供应商新增 / 编辑 / 内置详情 ——
+    if (showProviderEdit) {
+        val target = editingProvider
+        ProviderEditDialog(
+            initial = target,
+            keyHint = providerKeyHints[target?.id] ?: if (target?.hasKey == true) "已保存" else "未填 Key",
+            busy = providerBusy,
+            onSave = { id, name, baseUrl, plainKey, supportsReasoning ->
+                vm.saveProvider(
+                    id = id,
+                    name = name,
+                    baseUrl = baseUrl,
+                    plainKey = plainKey,
+                    supportsReasoning = supportsReasoning,
+                    selectAfterCreate = id == null
+                )
+                // 保存后回到供应商列表（新建项会自动切换为当前，列表里反色可见）
+                showProviderEdit = false
+                showProviderDialog = true
+            },
+            onRefreshModels = { p -> vm.refreshModelsFor(p.id) },
+            onDelete = { p ->
+                showProviderEdit = false
+                pendingDeleteProvider = p
+            },
+            onDismiss = {
+                showProviderEdit = false
+                showProviderDialog = true
+            }
+        )
+    }
+
+    // —— 删除供应商确认（从列表或编辑页进入，都先回设置页）——
+    pendingDeleteProvider?.let { p ->
+        InkConfirmDialog(
+            title = "删除供应商？",
+            message = "将删除「" + p.name + "」，已保存的 API Key 一并清除，不可恢复。",
+            confirmLabel = "删除",
+            onConfirm = {
+                vm.deleteProvider(p.id)
+                pendingDeleteProvider = null
+            },
+            onDismiss = { pendingDeleteProvider = null }
         )
     }
 
@@ -324,20 +431,6 @@ fun SettingsScreen(
         )
     }
 
-    // —— 备份 / 恢复入口（M5.7）——
-    if (showBackupDialog) {
-        BackupDialogView(
-            onExport = {
-                showBackupDialog = false
-                backupExportLauncher.launch(BackupManager.backupFileName())
-            },
-            onRestore = {
-                showBackupDialog = false
-                backupImportLauncher.launch(arrayOf("*/*"))
-            },
-            onDismiss = { showBackupDialog = false }
-        )
-    }
 
     // —— 恢复二次确认（M5.7：覆盖提示）——
     pendingRestoreUri?.let { uri ->
@@ -441,11 +534,28 @@ private fun SettingRow(label: String, value: String? = null, onClick: () -> Unit
         if (value != null) {
             Text(
                 text = value,
+                modifier = Modifier.padding(start = 12.dp),
                 fontSize = InkType.Alt,
-                color = Ink.InkMid
+                color = Ink.InkMid,
+                textAlign = TextAlign.End,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
+}
+
+/** 模型行取值：空列表（自定义供应商未拉取）→ 提示先拉取 */
+private fun modelRowValue(models: List<String>, model: String): String = when {
+    models.isEmpty() -> "先拉取模型"
+    model.isBlank() -> "未选择"
+    else -> model
+}
+
+/** 思考强度取值：自定义供应商且不支持思考参数时，追加不发送提示（0.9.7） */
+private fun thinkRowValue(tl: ThinkLevel, official: Boolean, supportsReasoning: Boolean): String {
+    val base = if (tl == ThinkLevel.LOW) tl.label + "（默认）" else tl.label
+    return if (!official && !supportsReasoning) base + " · 供应商不发送" else base
 }
 
 // —— 字体对话框（M5.7）——
@@ -542,40 +652,6 @@ private fun FontDialogView(
         ) {
             InkDialogTextButton("导入字体", onImport)
             InkDialogTextButton("关闭", onDismiss)
-        }
-    }
-}
-
-// —— 备份 / 恢复入口对话框（M5.7）——
-
-@Composable
-private fun BackupDialogView(
-    onExport: () -> Unit,
-    onRestore: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    InkDialog(onDismiss = onDismiss) {
-        Text(
-            text = "备份 / 恢复",
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp),
-            fontSize = InkType.Title,
-            fontWeight = FontWeight.SemiBold,
-            color = Ink.Ink
-        )
-        Text(
-            text = "备份包含：全部对话、设置、提示词与字体（不含 API Key）。恢复会覆盖当前数据并重启应用。",
-            modifier = Modifier.padding(horizontal = 16.dp),
-            fontSize = InkType.Alt,
-            color = Ink.InkMid
-        )
-        Spacer(Modifier.height(8.dp))
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.End
-        ) {
-            InkDialogTextButton("取消", onDismiss)
-            InkDialogTextButton("导出备份", onExport)
-            InkDialogTextButton("从备份恢复", onRestore)
         }
     }
 }

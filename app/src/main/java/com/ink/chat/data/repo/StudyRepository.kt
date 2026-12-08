@@ -10,6 +10,7 @@ import com.ink.chat.domain.model.StudyQuestion
 import com.ink.chat.domain.model.StudyRecord
 import com.ink.chat.domain.model.StudySummary
 import com.ink.chat.ui.study.StudyClassifier
+import com.ink.chat.util.SafeRegex
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.text.SimpleDateFormat
@@ -159,6 +160,29 @@ class StudyRepository(private val dao: StudyDao) {
         dao.deleteQuestion(id)
     }
 
+    /** 批量删除（管理模式下「删除所选」；逐条删，流水一并清掉） */
+    suspend fun deleteMany(ids: Collection<Long>): Int {
+        var n = 0
+        ids.distinct().forEach { id ->
+            runCatching {
+                dao.deleteRecordsOf(id)
+                dao.deleteQuestion(id)
+            }.onSuccess { n++ }
+        }
+        return n
+    }
+
+    /** 全部错题快照（导出 / 内存筛选用；非 Flow） */
+    suspend fun snapshot(): List<StudyQuestion> = dao.snapshotQuestions().map { it.toDomain() }
+
+    /** 全部错题流水（since = 0 即全量），按题目分组供导出与错因筛选 */
+    suspend fun allRecords(): List<StudyRecord> =
+        dao.recordsSince(0L).map { it.toDomain() }
+
+    /** 错题流水按题分组 */
+    suspend fun recordsByQuestion(): Map<Long, List<StudyRecord>> =
+        allRecords().groupBy { it.questionId }
+
     // —— 聚合统计 ——
 
     /** 整理总结用的本地统计（不含 AI 调用，瞬时完成） */
@@ -232,7 +256,7 @@ class StudyRepository(private val dao: StudyDao) {
         private const val DAY_MS = 24L * 60 * 60 * 1000
 
         fun fingerprintOf(card: StudyCard): String {
-            val raw = card.stem.trim().replace(Regex("\\s+"), " ") +
+            val raw = card.stem.trim().replace(SafeRegex.of("\\s+"), " ") +
                 card.options.joinToString("|") { it.label + "." + it.text.trim() }
             return raw.take(900)
         }

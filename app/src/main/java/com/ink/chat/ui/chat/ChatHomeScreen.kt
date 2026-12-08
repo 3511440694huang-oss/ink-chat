@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.ink.chat.domain.model.ConversationUsage
 import com.ink.chat.domain.model.ErrorAction
+import com.ink.chat.domain.model.GenerationStage
 import com.ink.chat.domain.model.Message
 import com.ink.chat.domain.model.MessageRole
 import com.ink.chat.domain.model.StudyMode
@@ -102,6 +103,8 @@ fun ChatHomeScreen(
     val phrases by vm.phrases.collectAsState()
     val studyMode by vm.studyMode.collectAsState()
     val wrongBookCount by vm.wrongBookCount.collectAsState()
+    // 生成阶段（M6.2）：把「正在思考」拆成 连接中 / 等待回答 / 接收中
+    val stages by vm.stages.collectAsState()
 
     var input by remember { mutableStateOf(TextFieldValue("")) }
     var showMath by rememberSaveable { mutableStateOf(false) }
@@ -266,6 +269,8 @@ fun ChatHomeScreen(
                                 },
                                 onOpenWrongBook = onOpenStudy,
                             ),
+                            // 分相提示：只有真正在生成的那条才有阶段（其余恒为 IDLE）
+                            waitStage = stages[m.id] ?: GenerationStage.IDLE,
                         )
                     }
                 }

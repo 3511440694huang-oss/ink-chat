@@ -57,7 +57,7 @@ val appModule = module {
 
     single { BackupManager(androidContext(), get(), get(), get()) }
 
-    single { ChatRepository(get(), get(), get(), get(), get(), get()) }
+    single { ChatRepository(get(), get(), get(), get(), get(), get(), get()) }
     single { SettingsRepository(get(), get(), get(), get()) }
     single { StudyRepository(get()) }
 

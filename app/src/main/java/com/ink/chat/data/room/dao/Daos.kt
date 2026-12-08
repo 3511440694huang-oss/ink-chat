@@ -200,6 +200,10 @@ interface ModelCacheDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(items: List<ModelCacheEntity>)
 
+    /** 全量替换前的清理：服务端下线的模型 ID 不能一直留在下拉列表里（0.9.7） */
+    @Query("DELETE FROM models_cache")
+    suspend fun clear()
+
     @Query("SELECT * FROM models_cache ORDER BY id ASC")
     suspend fun all(): List<ModelCacheEntity>
 }

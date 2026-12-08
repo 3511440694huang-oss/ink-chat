@@ -3,7 +3,7 @@ package com.ink.chat.util
 /** JSON 容错清洗（移植自 novel-agent）：剥围栏、去尾逗号。供 M5 联网/工具场景使用。 */
 object JsonCleaner {
 
-    private val TRAILING_COMMA = Regex(",\\s*([}\\]])")
+    private val TRAILING_COMMA = SafeRegex.of(",\\s*([\\}\\]])")
 
     fun clean(raw: String): String {
         var s = raw.trim()

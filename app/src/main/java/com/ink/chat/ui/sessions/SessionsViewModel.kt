@@ -150,6 +150,7 @@ class SessionsViewModel(
 
     fun exportOne(id: Long, resolver: ContentResolver, uri: Uri) {
         viewModelScope.launch {
+            _notice.value = Notice("正在导出…")
             val ok = runCatching {
                 withContext(Dispatchers.IO) {
                     val payload = repo.buildExport(id)
@@ -208,6 +209,7 @@ class SessionsViewModel(
     fun exportSelected(ids: Set<Long>, resolver: ContentResolver, uri: Uri) {
         if (ids.isEmpty()) return
         viewModelScope.launch {
+            _notice.value = Notice("正在导出 ${ids.size} 个会话…")
             val ok = runCatching {
                 withContext(Dispatchers.IO) {
                     val payload = repo.buildExportSelected(ids.toList())

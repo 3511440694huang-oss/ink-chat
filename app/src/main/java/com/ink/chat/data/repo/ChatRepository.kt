@@ -3,6 +3,7 @@ package com.ink.chat.data.repo
 import androidx.room.withTransaction
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.ink.chat.BuildConfig
 import com.ink.chat.data.datastore.AppSettings
 import com.ink.chat.data.datastore.CryptoManager
 import com.ink.chat.data.datastore.SettingsStore
@@ -24,11 +25,15 @@ import com.ink.chat.domain.model.ConversationRow
 import com.ink.chat.domain.model.ConversationUsage
 import com.ink.chat.domain.model.ErrorAction
 import com.ink.chat.domain.model.Message
+import com.ink.chat.domain.model.ModelProvider
 import com.ink.chat.domain.model.OutgoingAttachment
 import com.ink.chat.domain.model.OutgoingTextFile
 import com.ink.chat.domain.model.SendOutcome
+import com.ink.chat.network.ApiErrorMapper
 import com.ink.chat.network.ChatCanceledException
 import com.ink.chat.network.DeepSeekApi
+import com.ink.chat.network.GenerationTracker
+import com.ink.chat.network.StreamTimeouts
 import com.ink.chat.util.Pricing
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -47,14 +52,51 @@ class ChatRepository(
     private val api: DeepSeekApi,
     private val settings: SettingsStore,
     private val db: InkDatabase,
+    /** 供应商路由（0.9.7）：发请求前按当前供应商取 Key / baseUrl / 能力位 */
+    private val providerRepo: SettingsRepository,
 ) {
 
     companion object {
         const val DEFAULT_TITLE = "新对话"
 
-        /** 带图消息自动使用的模型（§2.1 D4 / A.5；V4.1 起统一正式名，旧 vision-exp 已下线） */
+        /**
+         * 带图消息的兜底模型（§2.1 D4 / A.5）。
+         * 真正用哪个由调用方经 [send] 的 visionModel 参数传入（按 /models 结果挑选），
+         * 这里只是拿不到模型列表时的兜底。0.9.7：统一为官方现行正式名 `deepseek-flash`
+         *（支持图像理解；旧名 deepseek-v4-flash / vision-exp 仅作历史称呼，不再使用）。
+         */
         const val VISION_MODEL = "deepseek-flash"
     }
+
+    /**
+     * 当前供应商的解密明文 Key（0.9.7）：
+     * 内置复用 [AppSettings.apiKeyEnc]；自定义用 providersJson 里各自的密文。
+     * 空 / 解密失败 → null（调用方转「未配置 API Key」）。
+     */
+    private fun providerKey(provider: ModelProvider, s: AppSettings): String? {
+        val enc = if (provider.isBuiltin) s.apiKeyEnc else provider.apiKeyEnc
+        return CryptoManager.decrypt(enc)?.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * 当前供应商可用的默认模型：
+     * - 官方：设置里的 model 优先，空则取 /models 缓存第一个；
+     * - 自定义：只认该供应商模型列表里的 ID——没拉取过就返回空，让发送失败并提示
+     *   「请先在设置里选择模型」，而不是把 deepseek-flash 发到别家端点（0.9.7）。
+     */
+    private fun defaultModelOf(s: AppSettings, provider: ModelProvider): String =
+        if (provider.isBuiltin) {
+            s.model.ifBlank { provider.models.firstOrNull().orEmpty() }
+        } else {
+            s.model.takeIf { it in provider.models } ?: provider.models.firstOrNull().orEmpty()
+        }
+
+    /**
+     * OpenCode 网关的会话头（0.9.8）：会话 ID 要「每段会话稳定、会话之间不同」，
+     * 这里用 供应商 id + 用途 + conversationId 拼出来；非 OpenCode 供应返回空 Map。
+     */
+    private fun providerHeaders(provider: ModelProvider, sessionId: String): Map<String, String> =
+        provider.sessionHeaders(sessionId, "ink-chat/${BuildConfig.VERSION_NAME}")
 
     fun messagesOf(conversationId: Long): Flow<List<Message>> =
         messageDao.byConversation(conversationId).map { list -> list.map { it.toDomain() } }
@@ -117,10 +159,11 @@ class ChatRepository(
         attachments: List<OutgoingAttachment> = emptyList(),
         textFiles: List<OutgoingTextFile> = emptyList(),
         extraSystemPrompt: String? = null,
+        visionModel: String? = null,
     ): SendOutcome {
         val s = settings.current()
-        val apiKey = CryptoManager.decrypt(s.apiKeyEnc)
-        if (apiKey.isNullOrBlank()) return SendOutcome.NoApiKey
+        val provider = providerRepo.activeProvider()
+        val apiKey = providerKey(provider, s) ?: return SendOutcome.NoApiKey
 
         val now = System.currentTimeMillis()
 
@@ -153,7 +196,7 @@ class ChatRepository(
             )
         )
 
-        return performGeneration(conversationId, placeholderId, apiKey, s, extraSystemPrompt)
+        return performGeneration(conversationId, placeholderId, apiKey, s, extraSystemPrompt, visionModel)
     }
 
     /**
@@ -164,17 +207,18 @@ class ChatRepository(
         conversationId: Long,
         assistantMessageId: Long,
         extraSystemPrompt: String? = null,
+        visionModel: String? = null,
     ): SendOutcome {
         val s = settings.current()
-        val apiKey = CryptoManager.decrypt(s.apiKeyEnc)
-        if (apiKey.isNullOrBlank()) return SendOutcome.NoApiKey
+        val provider = providerRepo.activeProvider()
+        val apiKey = providerKey(provider, s) ?: return SendOutcome.NoApiKey
 
         val row = messageDao.byId(assistantMessageId)
             ?: return SendOutcome.Failure("消息已不存在。", ErrorAction.NONE)
         if (row.role != "assistant") return SendOutcome.Failure("只支持重新生成回答。", ErrorAction.NONE)
 
         messageDao.resetForRetry(assistantMessageId)
-        return performGeneration(conversationId, assistantMessageId, apiKey, s, extraSystemPrompt)
+        return performGeneration(conversationId, assistantMessageId, apiKey, s, extraSystemPrompt, visionModel)
     }
 
     /** 单条删除（§2.1 A8） */
@@ -185,6 +229,30 @@ class ChatRepository(
     /** 启动清扫：悬挂 sending → canceled（进程被杀等留下的半截） */
     suspend fun cleanupDanglingSending() {
         messageDao.cancelDanglingSending()
+    }
+
+    /**
+     * 孤儿收敛（M6.2）：数据库里还标着 sending，但进程内没有任何活动任务。
+     *
+     * 触发场景：进程被系统杀掉、切后台后协程被冻结、网络线程卡死但协程还挂着。
+     * 旧行为下这行会一直显示「正在思考」并且「重试」不可用（只能新开会话或重启）。
+     * 现在统一收敛成 failed（保留已收半截内容），用户立刻能看到「重试」入口。
+     *
+     * @param graceMs 宽限期：`insert` 占位行与 `GenerationTracker.begin` 之间有毫秒级空窗，
+     *   小于该时长的行一律不动，避免误杀刚发出的消息。
+     * @return true = 本次确实收敛了一行
+     */
+    suspend fun reclaimOrphanSending(assistantId: Long, graceMs: Long = 15_000L): Boolean {
+        if (GenerationTracker.isActive(assistantId)) return false
+        val row = runCatching { messageDao.byId(assistantId) }.getOrNull() ?: return false
+        if (row.role != "assistant" || row.status != "sending") return false
+        if (System.currentTimeMillis() - row.createdAt < graceMs) return false
+        messageDao.finish(
+            assistantId, "failed", ApiErrorMapper.INTERRUPTED,
+            row.content, row.reasoningContent, null, null, null,
+        )
+        conversationDao.touch(row.conversationId, System.currentTimeMillis())
+        return true
     }
 
     // —— 会话管理（M3，§2.1 B1-B10）——
@@ -238,12 +306,14 @@ class ChatRepository(
      */
     suspend fun summarize(conversationId: Long): SendOutcome {
         val s = settings.current()
-        val apiKey = CryptoManager.decrypt(s.apiKeyEnc)
-        if (apiKey.isNullOrBlank()) return SendOutcome.NoApiKey
+        val provider = providerRepo.activeProvider()
+        val apiKey = providerKey(provider, s) ?: return SendOutcome.NoApiKey
 
         val history = messageDao.listByConversation(conversationId)
             .filter { it.content.isNotBlank() && it.status != "failed" }
         if (history.isEmpty()) return SendOutcome.Failure("这个会话还没有可总结的内容。", ErrorAction.NONE)
+        val model = defaultModelOf(s, provider)
+        if (model.isBlank()) return SendOutcome.Failure("请先在设置里选择模型。", ErrorAction.NONE)
 
         val transcript = buildString {
             history.forEach { m ->
@@ -264,11 +334,17 @@ class ChatRepository(
         val outcome = try {
             api.chatCompletions(
                 apiKey = apiKey,
-                model = s.model,
+                model = model,
                 messages = messages,
                 stream = false,
                 thinkingEnabled = false,
                 effort = null,
+                baseUrl = provider.baseUrl,
+                // 官方给 {"thinking":{"type":"disabled"}} 真正关闭；自定义 officialThinking=false，
+                // 加上 supportsReasoning=false → 完全不传思考参数（0.9.7 修正 ①）
+                officialThinking = provider.isBuiltin,
+                supportsReasoning = false,
+                extraHeaders = providerHeaders(provider, "ink-chat-${provider.id}-summary-$conversationId"),
             )
         } catch (e: CancellationException) {
             throw e
@@ -292,7 +368,7 @@ class ChatRepository(
             usageDao.insert(
                 UsageEntity(
                     conversationId = conversationId,
-                    model = s.model,
+                    model = model,
                     inputTokens = outcome.promptTokens,
                     outputTokens = outcome.completionTokens,
                     cacheHitTokens = outcome.cacheHitTokens,
@@ -403,40 +479,83 @@ class ChatRepository(
 
     // —— 生成主链（send / regenerate 共用）——
 
+    /**
+     * 生成主链入口（M6.2）。
+     *
+     * 职责边界：这里只做「登记 → 执行 → 注销」。登记是 UI 判断「这条 sending 是真的在跑
+     * 还是孤儿」的唯一依据；注销放在 finally，保证无论成功/失败/取消都不会留下假活动。
+     */
     private suspend fun performGeneration(
         conversationId: Long,
         assistantId: Long,
         apiKey: String,
         s: AppSettings,
         extraSystemPrompt: String? = null,
+        visionModel: String? = null,
     ): SendOutcome {
+        GenerationTracker.begin(assistantId, conversationId)
+        return try {
+            performGenerationInner(conversationId, assistantId, apiKey, s, extraSystemPrompt, visionModel)
+        } finally {
+            GenerationTracker.end(assistantId)
+        }
+    }
+
+    private suspend fun performGenerationInner(
+        conversationId: Long,
+        assistantId: Long,
+        apiKey: String,
+        s: AppSettings,
+        extraSystemPrompt: String? = null,
+        visionModel: String? = null,
+    ): SendOutcome {
+        // 整轮预算（含重试）：超时后由网络层看门狗打断，落 failed + 可重试
+        val deadlineAt = System.currentTimeMillis() + StreamTimeouts.TOTAL_MS
         var lastContent = ""
         var lastReasoning = ""
         try {
+            // 0.9.7：按当前供应商路由（Key 已在 send/regenerate 校验；这里只取端点与能力位）
+            val provider = providerRepo.activeProvider()
             // 3) 全量历史装配（排除自身 / failed / 空助手消息；§4.5）
             val history = messageDao.listByConversation(conversationId)
                 .filter { it.id != assistantId && it.status != "failed" }
                 .filterNot { it.role == "assistant" && it.content.isEmpty() }
-
-            // M5：末条带附件消息 → vision 模型 + file 内容块；联网开（且无图）→ Anthropic 兼容端点
-            val visionMsgId = history.lastOrNull { it.role == "user" && !it.attachments.isNullOrEmpty() }?.id
-            val useVision = visionMsgId != null
-            val model = if (useVision) VISION_MODEL else s.model
-            val useWeb = s.webSearch && !useVision
-            val apiMessages = buildApiMessages(
-                history,
-                useTools = useWeb,
-                visionMsgId = visionMsgId,
-                systemPrompt = mergeSystemPrompt(extraSystemPrompt, s.systemPrompt),
-            )
             if (history.isEmpty()) {
                 messageDao.finish(assistantId, "failed", "没有可用的上下文。", "", null, null, null, null)
                 return SendOutcome.Failure("没有可用的上下文。", ErrorAction.NONE)
             }
 
+            // M5：末条带附件消息 → vision 模型 + file 内容块（仅官方）；联网开（且无图）→ Anthropic 兼容端点
+            // 0.9.7：自定义供应商一律不发送 DeepSeek file 块、不联网（契约 §5）
+            val visionMsgId = history.lastOrNull { it.role == "user" && !it.attachments.isNullOrEmpty() }?.id
+            val useVision = visionMsgId != null && provider.isBuiltin
+            val selectedModel = defaultModelOf(s, provider)
+            if (selectedModel.isBlank()) {
+                messageDao.finish(assistantId, "failed", "请先在设置里选择模型。", "", null, null, null, null)
+                conversationDao.touch(conversationId, System.currentTimeMillis())
+                return SendOutcome.Failure("请先在设置里选择模型。", ErrorAction.NONE)
+            }
+            val model = if (useVision) (visionModel?.takeIf { it.isNotBlank() } ?: VISION_MODEL) else selectedModel
+            val useWeb = s.webSearch && !useVision && provider.isBuiltin
+            val apiMessages = buildApiMessages(
+                history,
+                useTools = useWeb,
+                // 关键：自定义供应商时 useVision=false，必须把原始 id 清掉——
+                // 否则 buildApiMessages 仍会生成 DeepSeek 专用 file 块，请求会炸（0.9.7 修正）
+                visionMsgId = if (useVision) visionMsgId else null,
+                systemPrompt = mergeSystemPrompt(extraSystemPrompt, s.systemPrompt),
+            )
+
             // 4) 调用（流式时按段更新占位行——每批一次 DB 写；联网走 Anthropic 兼容端点非流式）
+            // M6.2：把阶段与「收到任意字节」回调给 GenerationTracker，UI 据此分相显示
             val outcome = if (useWeb) {
-                api.anthropicMessages(apiKey, model, apiMessages)
+                // 联网走官方 Anthropic 兼容端点：请求体保持 0.9.6 形态（不新增未验证的思考字段；
+                // 该分支不带 effort 的事实由 docs/thinking-audit-097.md 记录）
+                api.anthropicMessages(
+                    apiKey = apiKey,
+                    model = model,
+                    messages = apiMessages,
+                )
             } else {
                 api.chatCompletions(
                     apiKey = apiKey,
@@ -445,11 +564,20 @@ class ChatRepository(
                     stream = s.stream,
                     thinkingEnabled = s.thinkingEnabled,
                     effort = s.effort,
-                ) { content, reasoning ->
-                    lastContent = content
-                    lastReasoning = reasoning
-                    messageDao.updateStreaming(assistantId, content, reasoning.ifEmpty { null })
-                }
+                    baseUrl = provider.baseUrl,
+                    officialThinking = provider.isBuiltin,
+                    supportsReasoning = provider.supportsReasoning,
+                    // OpenCode Go 缺 x-opencode-session 会 400 MissingSessionID（0.9.8）
+                    extraHeaders = providerHeaders(provider, "ink-chat-${provider.id}-conversation-$conversationId"),
+                    onPhase = { phase -> GenerationTracker.phase(assistantId, phase) },
+                    onSignal = { GenerationTracker.signal(assistantId) },
+                    deadlineAt = deadlineAt,
+                    onBatch = { content, reasoning ->
+                        lastContent = content
+                        lastReasoning = reasoning
+                        messageDao.updateStreaming(assistantId, content, reasoning.ifEmpty { null })
+                    },
+                )
             }
 
             // 5) 收尾落库
@@ -520,7 +648,10 @@ class ChatRepository(
     suspend fun generateStudyReview(digest: String): String? {
         if (digest.isBlank()) return null
         val s = settings.current()
-        val apiKey = CryptoManager.decrypt(s.apiKeyEnc) ?: return null
+        val provider = providerRepo.activeProvider()
+        val apiKey = providerKey(provider, s) ?: return null
+        val model = defaultModelOf(s, provider)
+        if (model.isBlank()) return null
         val prompt = buildString {
             append("下面是我的错题清单。请做一次「学习总结」，要求：\n")
             append("1. 用 3–5 条指出我最薄弱的环节（按知识点归类，不要逐题复述）；\n")
@@ -538,11 +669,17 @@ class ChatRepository(
         val outcome = try {
             api.chatCompletions(
                 apiKey = apiKey,
-                model = s.model,
+                model = model,
                 messages = messages,
                 stream = false,
                 thinkingEnabled = false,
                 effort = null,
+                baseUrl = provider.baseUrl,
+                // 官方给 {"thinking":{"type":"disabled"}} 真正关闭；自定义 officialThinking=false，
+                // 加上 supportsReasoning=false → 完全不传思考参数（0.9.7 修正 ①）
+                officialThinking = provider.isBuiltin,
+                supportsReasoning = false,
+                extraHeaders = providerHeaders(provider, "ink-chat-${provider.id}-review"),
             )
         } catch (e: CancellationException) {
             throw e

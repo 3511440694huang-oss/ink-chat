@@ -1,6 +1,7 @@
 package com.ink.chat.data.transfer
 
 import com.google.gson.GsonBuilder
+import com.ink.chat.util.SafeRegex
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -109,5 +110,5 @@ object TransferCodec {
     }
 
     private fun safeTitle(t: String): String =
-        t.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "").take(24)
+        t.replace(SafeRegex.of("[\\\\/:*?\"<>|\\s]+"), "").take(24)
 }

@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.ink.chat.util.SafeRegex
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -35,8 +36,8 @@ class FontManager(private val context: Context) {
 
         private val FONT_EXT = setOf("ttf", "otf", "ttc")
 
-        /** 文件名非法字符（路径分隔 / 通配等 → 下划线） */
-        private val ILLEGAL = Regex("[\\\\/:*?\"<>|\\s]")
+        /** 文件名非法字符（路径分隔 / 通配等 → 下划线）；经 SafeRegex 构造，真机 ICU 下也安全 */
+        private val ILLEGAL = SafeRegex.of("[\\\\/:*?\"<>|\\s]")
     }
 
     private val dir: File get() = File(context.filesDir, "fonts").apply { if (!exists()) mkdirs() }

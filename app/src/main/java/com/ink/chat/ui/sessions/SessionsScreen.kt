@@ -157,8 +157,17 @@ fun SessionsScreen(
                 }
             }
         } else {
-            val pinned = list.filter { it.pinned }
-            val normal = list.filterNot { it.pinned }
+            if (activeQuery.isNotEmpty()) {
+                Text(
+                    text = "搜索「" + activeQuery + "」：" + list.size + " 个对话",
+                    modifier = Modifier.padding(horizontal = Ink.PadPage, vertical = 2.dp),
+                    fontSize = InkType.Caption,
+                    color = Ink.InkMid,
+                    maxLines = 1
+                )
+            }
+            val pinned = remember(list) { list.filter { it.pinned } }
+            val normal = remember(list) { list.filterNot { it.pinned } }
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
                 flingBehavior = rememberNoFlingBehavior()
@@ -213,7 +222,10 @@ fun SessionsScreen(
     if (confirmBatchDelete) {
         InkConfirmDialog(
             title = "删除这 ${selected.size} 个会话？",
-            message = "将删除这些会话的全部消息，不可恢复。",
+            message = buildString {
+                append("将删除所选会话的全部消息（含置顶会话），不可恢复。")
+                if (selected.size >= 20) append("\n数量较多，删除可能需要几秒。")
+            },
             confirmLabel = "删除",
             onConfirm = {
                 vm.deleteSelected()

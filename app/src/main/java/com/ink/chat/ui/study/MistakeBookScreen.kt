@@ -2,6 +2,7 @@ package com.ink.chat.ui.study
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,19 +12,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +33,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -40,13 +42,15 @@ import com.ink.chat.domain.model.StudyRecord
 import com.ink.chat.domain.model.StudyReason
 import com.ink.chat.domain.model.StudySummary
 import com.ink.chat.ui.components.InkChip
+import com.ink.chat.ui.components.InkConfirmDialog
 import com.ink.chat.ui.components.InkNotice
+import com.ink.chat.ui.components.InkSelectDialog
+import com.ink.chat.ui.components.InkTopBar
 import com.ink.chat.ui.components.inkClickable
 import com.ink.chat.ui.components.rememberNoFlingBehavior
 import com.ink.chat.ui.markdown.InlineRichText
 import com.ink.chat.ui.markdown.InkMarkdown
 import com.ink.chat.ui.markdown.MarkdownBody
-import com.ink.chat.ui.components.InkTopBar
 import com.ink.chat.ui.theme.Ink
 import com.ink.chat.ui.theme.InkType
 import com.ink.chat.ui.theme.LocalInkFontFamily
@@ -57,12 +61,15 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 错题本（M6.0「学堂」）。
+ * 错题本（M6.0「学堂」；0.9.4 补完善）。
  *
- * 三个视图共处一屏、无转场：
- * ① 列表：统计条 + 学科筛选 + 错题行（题干摘要 / 知识点 / 错了几次 / 最近一次错在什么时候）；
- * ② 详情：完整题目 + 正确答案 + 解析 + 错题时间线（何时、选了什么、错因）+ 掌握 / 删除；
- * ③ 复盘：点「复盘」把本地统计交给模型，生成薄弱点分析 + 复习计划，整屏滚动阅读。
+ * 四个视图共处一屏、无转场：
+ * ① 列表：统计条 + 四维筛选（学科 / 状态 / 错因 / 时间）+ 错题行；管理模式可批量掌握 / 删除 / 导出；
+ * ② 详情：完整题目 + 正确答案 + 解析 + 错题时间线 + 掌握 / 删除；
+ * ③ 复盘：把本地统计交给模型，生成薄弱点分析与复习计划（自动留档）；
+ * ④ 复盘记录：本地留档列表，可回看 / 删除。
+ *
+ * 导出落点：Android 10+ 写系统「下载/ink-chat」，10 以下写应用外部目录（无存储权限也能用）。
  */
 @Composable
 fun MistakeBookScreen(
@@ -72,32 +79,61 @@ fun MistakeBookScreen(
     val questions by vm.questions.collectAsState()
     val summary by vm.summary.collectAsState()
     val subjects by vm.subjects.collectAsState()
-    val filter by vm.subjectFilter.collectAsState()
+    val filter by vm.filter.collectAsState()
     val detail by vm.detail.collectAsState()
     val records by vm.records.collectAsState()
     val review by vm.review.collectAsState()
     val generating by vm.generating.collectAsState()
     val notice by vm.notice.collectAsState()
+    val manage by vm.manage.collectAsState()
+    val selected by vm.selected.collectAsState()
+    val exporting by vm.exporting.collectAsState()
+    val archive by vm.archive.collectAsState()
+    val archiveOpen by vm.archiveOpen.collectAsState()
+    val statusCounts by vm.statusCounts.collectAsState()
+
+    val context = LocalContext.current
+    LaunchedEffect(Unit) {
+        // 留档目录与应用上下文绑定（幂等）
+        ReviewArchive.attach(context)
+        vm.refreshArchive()
+    }
+
+    var reasonPicker by remember { mutableStateOf(false) }
+    var exportPicker by remember { mutableStateOf(false) }
+    var exportSelectedPicker by remember { mutableStateOf(false) }
+    var confirmBatchDelete by remember { mutableStateOf(false) }
+    var pendingDeleteArchive by remember { mutableStateOf<ReviewArchive.Entry?>(null) }
 
     Column(Modifier.fillMaxSize().background(Ink.Paper)) {
         InkTopBar(
             title = when {
                 review != null -> "复盘总结"
+                archiveOpen -> "复盘记录"
                 detail != null -> "错题详情"
+                manage -> "已选 ${selected.size} 题"
                 else -> "错题本"
             },
-            leftIcon = Icons.AutoMirrored.Outlined.ArrowBack,
+            leftIcon = if (manage) Icons.Outlined.Close else Icons.AutoMirrored.Outlined.ArrowBack,
             onLeft = {
                 when {
+                    manage -> vm.exitManage()
                     review != null -> vm.closeReview()
+                    archiveOpen -> vm.closeArchiveList()
                     detail != null -> vm.closeDetail()
                     else -> onBack()
                 }
             },
-            rightTextActions = if (detail == null && review == null) {
-                listOf((if (generating) "生成中…" else "复盘") to { vm.generateReview() })
-            } else {
-                emptyList()
+            rightTextActions = when {
+                detail != null || review != null || archiveOpen -> emptyList()
+                manage -> {
+                    val allSelected = questions.isNotEmpty() && selected.containsAll(questions.map { it.id })
+                    listOf((if (allSelected) "清空" else "全选") to { vm.toggleSelectAll(questions) })
+                }
+                else -> listOf(
+                    "导出" to { exportPicker = true },
+                    (if (generating) "生成中…" else "复盘") to { vm.generateReview() },
+                )
             },
         )
 
@@ -107,6 +143,12 @@ fun MistakeBookScreen(
 
         when {
             review != null -> ReviewView(review!!)
+            archiveOpen -> ArchiveView(
+                entries = archive,
+                onOpen = vm::openArchived,
+                onDelete = { pendingDeleteArchive = it },
+                onGenerate = { vm.closeArchiveList(); vm.generateReview() },
+            )
             detail != null -> DetailView(
                 question = detail!!,
                 records = records,
@@ -119,12 +161,94 @@ fun MistakeBookScreen(
                 summary = summary,
                 subjects = subjects,
                 filter = filter,
-                onFilter = vm::setFilter,
-                onOpen = vm::open,
+                counts = statusCounts,
+                archiveCount = archive.size,
+                manage = manage,
+                selected = selected,
+                exporting = exporting,
+                onFilterSubject = vm::setSubject,
+                onFilterStatus = vm::setStatus,
+                onFilterReason = { reasonPicker = true },
+                onFilterDays = vm::setSinceDays,
+                onClearFilter = vm::clearFilter,
+                onOpen = { if (manage) vm.toggleSelect(it.id) else vm.open(it) },
+                onOpenArchive = vm::openArchiveList,
                 onReview = { vm.generateReview() },
                 generating = generating,
+                onSelectAll = { vm.toggleSelectAll(questions) },
+                onDeleteSelected = { confirmBatchDelete = true },
+                onMasterSelected = vm::masterSelected,
+                onExportSelected = { exportSelectedPicker = true },
+                onExportAll = { exportPicker = true },
             )
         }
+    }
+
+    // —— 筛选：错因面板 ——
+    if (reasonPicker) {
+        val options = listOf("全部错因") + StudyReason.all
+        InkSelectDialog(
+            title = "按错因筛选",
+            options = options,
+            selectedIndex = options.indexOf(filter.reason ?: "全部错因").coerceAtLeast(0),
+            onSelect = { idx ->
+                vm.setReason(if (idx <= 0) null else options[idx])
+                reasonPicker = false
+            },
+            onDismiss = { reasonPicker = false },
+        )
+    }
+
+    // —— 导出格式选择 ——
+    if (exportPicker) {
+        InkSelectDialog(
+            title = "导出当前 ${questions.size} 题",
+            options = listOf("Markdown（便于阅读）", "JSON（便于备份/分析）"),
+            selectedIndex = -1,
+            onSelect = { idx ->
+                vm.export(context, if (idx == 0) StudyExporter.Format.MARKDOWN else StudyExporter.Format.JSON)
+                exportPicker = false
+            },
+            onDismiss = { exportPicker = false },
+        )
+    }
+    if (exportSelectedPicker) {
+        InkSelectDialog(
+            title = "导出所选 ${selected.size} 题",
+            options = listOf("Markdown（便于阅读）", "JSON（便于备份/分析）"),
+            selectedIndex = -1,
+            onSelect = { idx ->
+                vm.exportSelected(context, if (idx == 0) StudyExporter.Format.MARKDOWN else StudyExporter.Format.JSON)
+                exportSelectedPicker = false
+            },
+            onDismiss = { exportSelectedPicker = false },
+        )
+    }
+
+    if (confirmBatchDelete) {
+        InkConfirmDialog(
+            title = "删除所选的 ${selected.size} 道错题？",
+            message = "题目和它们的做题记录都会一起删除，不可恢复。",
+            confirmLabel = "删除",
+            onConfirm = {
+                vm.deleteSelected()
+                confirmBatchDelete = false
+            },
+            onDismiss = { confirmBatchDelete = false },
+        )
+    }
+
+    pendingDeleteArchive?.let { entry ->
+        InkConfirmDialog(
+            title = "删除这条复盘记录？",
+            message = "「" + entry.title + "」删除后不可恢复。",
+            confirmLabel = "删除",
+            onConfirm = {
+                vm.deleteArchived(entry)
+                pendingDeleteArchive = null
+            },
+            onDismiss = { pendingDeleteArchive = null },
+        )
     }
 }
 
@@ -135,11 +259,26 @@ private fun ListView(
     questions: List<StudyQuestion>,
     summary: StudySummary,
     subjects: List<String>,
-    filter: String?,
-    onFilter: (String?) -> Unit,
+    filter: MistakeBookViewModel.Filter,
+    counts: Map<MistakeBookViewModel.StatusFilter, Int>,
+    archiveCount: Int,
+    manage: Boolean,
+    selected: Set<Long>,
+    exporting: Boolean,
+    onFilterSubject: (String?) -> Unit,
+    onFilterStatus: (MistakeBookViewModel.StatusFilter) -> Unit,
+    onFilterReason: () -> Unit,
+    onFilterDays: (Int?) -> Unit,
+    onClearFilter: () -> Unit,
     onOpen: (StudyQuestion) -> Unit,
+    onOpenArchive: () -> Unit,
     onReview: () -> Unit,
     generating: Boolean,
+    onSelectAll: () -> Unit,
+    onDeleteSelected: () -> Unit,
+    onMasterSelected: () -> Unit,
+    onExportSelected: () -> Unit,
+    onExportAll: () -> Unit,
 ) {
     val listState = rememberLazyListState()
     val noFling = rememberNoFlingBehavior()
@@ -148,10 +287,12 @@ private fun ListView(
         Spacer(Modifier.height(10.dp))
         // 统计条（真实数据；错题本为空时只显示一行提示）
         Text(
-            text = if (summary.total == 0) {
-                "还没有错题。在学习模式里做题，做错会自动收进来。"
-            } else {
-                "共 ${summary.total} 题 · 待复习 ${summary.active} · 今日错 ${summary.wrongToday} · 本周错 ${summary.wrongWeek}"
+            text = when {
+                summary.total == 0 -> "还没有错题。在学习模式里做题，做错会自动收进来。"
+                filter.isDefault ->
+                    "共 ${summary.total} 题 · 待复习 ${summary.active} · 今日错 ${summary.wrongToday} · 本周错 ${summary.wrongWeek}"
+                else ->
+                    "筛选：${questions.size} 题 / 共 ${summary.total} 题 · 待复习 ${summary.active} · 本周错 ${summary.wrongWeek}"
             },
             fontSize = InkType.Alt,
             lineHeight = inkLh(24f),
@@ -174,32 +315,86 @@ private fun ListView(
                 maxLines = 2,
             )
         }
+        // 复盘留档入口（有留档时才出现，避免新生负担）
+        if (archiveCount > 0 && !manage) {
+            Spacer(Modifier.height(6.dp))
+            Row(
+                Modifier.fillMaxWidth().height(Ink.Touch).inkClickable(onOpenArchive),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "复盘记录（$archiveCount）",
+                    fontSize = InkType.Caption,
+                    color = Ink.Ink,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("▸", fontSize = InkType.Caption, color = Ink.InkMid)
+            }
+        }
+        Spacer(Modifier.height(4.dp))
     }
 
-    // 学科筛选
+    // 筛选第 1 行：学科
     if (subjects.isNotEmpty()) {
         Row(
             Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = Ink.PadPage, vertical = 6.dp),
+                .padding(horizontal = Ink.PadPage, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            InkChip("全部", selected = filter == null) { onFilter(null) }
+            InkChip("全部学科", selected = filter.subject == null) { onFilterSubject(null) }
             subjects.forEach { s ->
-                InkChip(s, selected = filter == s) { onFilter(s) }
+                InkChip(s, selected = filter.subject == s) { onFilterSubject(s) }
             }
         }
-        Box(Modifier.fillMaxWidth().height(Ink.Hairline).background(Ink.Line))
     }
+
+    // 筛选第 2 行：状态 / 错因 / 时间
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = Ink.PadPage, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        MistakeBookViewModel.StatusFilter.entries.forEach { st ->
+            val n = counts[st] ?: 0
+            InkChip("${st.label} $n", selected = filter.status == st) { onFilterStatus(st) }
+        }
+        InkChip(filter.reason?.let { "错因 $it" } ?: "错因", selected = filter.reason != null) { onFilterReason() }
+        InkChip("近 7 天", selected = filter.sinceDays == 7) {
+            onFilterDays(if (filter.sinceDays == 7) null else 7)
+        }
+        if (!filter.isDefault) {
+            InkChip("清除筛选", selected = false) { onClearFilter() }
+        }
+    }
+    Box(Modifier.fillMaxWidth().height(Ink.Hairline).background(Ink.Line))
 
     if (questions.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(
-                if (summary.total == 0) "做个题试试" else "这个学科还没有错题",
-                fontSize = InkType.Alt,
-                color = Ink.InkMid,
-            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    if (summary.total == 0) "做个题试试" else "这个筛选条件下没有错题",
+                    fontSize = InkType.Alt,
+                    color = Ink.InkMid,
+                )
+                if (!filter.isDefault) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "清除筛选",
+                        modifier = Modifier
+                            .height(Ink.Touch)
+                            .inkClickable(onClearFilter)
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        fontSize = InkType.Alt,
+                        color = Ink.Ink,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
         }
         return
     }
@@ -211,32 +406,106 @@ private fun ListView(
         modifier = Modifier.fillMaxSize(),
     ) {
         items(questions, key = { it.id }) { q ->
-            QuestionRow(q) { onOpen(q) }
+            QuestionRow(
+                q = q,
+                manage = manage,
+                checked = q.id in selected,
+                onClick = { onOpen(q) },
+            )
         }
-        item {
-            Spacer(Modifier.height(8.dp))
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(Ink.Touch)
-                    .border(Ink.StrongLine, Ink.Ink)
-                    .inkClickable(enabled = !generating) { onReview() },
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    if (generating) "正在生成复盘…" else "生成复盘总结",
-                    fontSize = InkType.Alt,
-                    color = Ink.Ink,
-                    fontWeight = FontWeight.SemiBold,
-                )
+        if (!manage) {
+            item {
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(Ink.Touch)
+                            .border(Ink.StrongLine, Ink.Ink)
+                            .inkClickable(enabled = !generating) { onReview() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            if (generating) "正在生成复盘…" else "生成复盘总结",
+                            fontSize = InkType.Alt,
+                            color = Ink.Ink,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(Ink.Touch)
+                            .border(Ink.Hairline, Ink.Line)
+                            .inkClickable(enabled = !exporting) { onExportAll() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            if (exporting) "导出中…" else "导出全部",
+                            fontSize = InkType.Alt,
+                            color = Ink.Ink,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
             }
-            Spacer(Modifier.height(24.dp))
+        }
+    }
+
+    // 批量操作条（管理模式下固定底部）
+    if (manage) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .background(Ink.Paper)
+        ) {
+            Column {
+                Box(Modifier.fillMaxWidth().height(Ink.Hairline).background(Ink.Line))
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = Ink.PadPage, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    BatchAction("全选", true, onSelectAll)
+                    BatchAction(if (exporting) "导出…" else "导出", selected.isNotEmpty() && !exporting, onExportSelected)
+                    BatchAction("掌握", selected.isNotEmpty(), onMasterSelected)
+                    BatchAction("删除", selected.isNotEmpty(), onDeleteSelected)
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun QuestionRow(q: StudyQuestion, onClick: () -> Unit) {
+private fun androidx.compose.foundation.layout.RowScope.BatchAction(
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier
+            .weight(1f)
+            .height(Ink.Touch)
+            .border(Ink.StrongLine, if (enabled) Ink.Ink else Ink.Line)
+            .inkClickable(enabled = enabled) { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            label,
+            fontSize = InkType.Alt,
+            color = if (enabled) Ink.Ink else Ink.InkMid,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
+private fun QuestionRow(
+    q: StudyQuestion,
+    manage: Boolean,
+    checked: Boolean,
+    onClick: () -> Unit,
+) {
     Column(
         Modifier
             .fillMaxWidth()
@@ -244,6 +513,16 @@ private fun QuestionRow(q: StudyQuestion, onClick: () -> Unit) {
             .padding(vertical = 12.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (manage) {
+                Box(
+                    Modifier
+                        .width(18.dp)
+                        .height(18.dp)
+                        .border(Ink.StrongLine, Ink.Ink)
+                        .background(if (checked) Ink.Ink else Ink.Paper)
+                )
+                Spacer(Modifier.width(10.dp))
+            }
             Text(
                 text = q.subject,
                 fontSize = InkType.Caption,
@@ -519,7 +798,7 @@ private fun RecordRow(r: StudyRecord) {
 // —— ③ 复盘 ——
 
 @Composable
-private fun ReviewView(text: String) {
+private fun ReviewView(review: MistakeBookViewModel.ReviewText) {
     Column(
         Modifier
             .fillMaxSize()
@@ -527,7 +806,86 @@ private fun ReviewView(text: String) {
             .padding(horizontal = Ink.PadPage)
             .padding(top = 12.dp, bottom = 40.dp)
     ) {
-        InkMarkdown(text, Modifier.fillMaxWidth(), Ink.Ink)
+        if (review.archivedId != null) {
+            Text(
+                "本地留档 · 可随时回看",
+                fontSize = InkType.Caption,
+                color = Ink.InkMid,
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+        InkMarkdown(text = review.text, color = Ink.Ink)
+    }
+}
+
+// —— ④ 复盘记录 ——
+
+@Composable
+private fun ArchiveView(
+    entries: List<ReviewArchive.Entry>,
+    onOpen: (ReviewArchive.Entry) -> Unit,
+    onDelete: (ReviewArchive.Entry) -> Unit,
+    onGenerate: () -> Unit,
+) {
+    if (entries.isEmpty()) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("还没有复盘记录。", fontSize = InkType.Alt, color = Ink.InkMid)
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    Modifier
+                        .height(Ink.Touch)
+                        .border(Ink.StrongLine, Ink.Ink)
+                        .inkClickable(onGenerate)
+                        .padding(horizontal = 16.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("生成一次复盘", fontSize = InkType.Alt, color = Ink.Ink, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+        return
+    }
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = Ink.PadPage, vertical = 8.dp),
+        flingBehavior = rememberNoFlingBehavior(),
+    ) {
+        items(entries, key = { it.id }) { e ->
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .inkClickable { onOpen(e) }
+                    .padding(vertical = 12.dp)
+            ) {
+                Text(
+                    e.title,
+                    fontSize = InkType.Body,
+                    color = Ink.InkDeep,
+                    maxLines = 2,
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        stampOf(e.createdAt) + " · " + e.chars + " 字",
+                        fontSize = InkType.Caption,
+                        color = Ink.InkMid,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "删除",
+                        modifier = Modifier
+                            .height(Ink.Touch)
+                            .inkClickable { onDelete(e) }
+                            .padding(start = 12.dp, top = 12.dp),
+                        fontSize = InkType.Caption,
+                        color = Ink.InkMid,
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Box(Modifier.fillMaxWidth().height(Ink.Hairline).background(Ink.Line))
+            }
+        }
     }
 }
 
@@ -537,4 +895,7 @@ private fun shortDate(ts: Long): String =
     SimpleDateFormat("M/d", Locale.getDefault()).format(Date(ts))
 
 private fun fullDate(ts: Long): String =
+    SimpleDateFormat("M月d日 HH:mm", Locale.getDefault()).format(Date(ts))
+
+private fun stampOf(ts: Long): String =
     SimpleDateFormat("M月d日 HH:mm", Locale.getDefault()).format(Date(ts))

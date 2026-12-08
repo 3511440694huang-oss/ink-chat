@@ -30,6 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.ink.chat.domain.model.GenerationStage
 import com.ink.chat.domain.model.Message
 import com.ink.chat.domain.model.MessageRole
 import com.ink.chat.domain.model.MessageStatus
@@ -70,6 +71,8 @@ fun InkMessageBlock(
     /** 选择复制模式（M6.1）：开启后正文可长按拖选，配合系统复制菜单 */
     selectionMode: Boolean = false,
     onToggleSelection: () -> Unit = {},
+    /** 生成阶段（M6.2）：仅最后一条正在生成的消息有意义，用于分相提示 */
+    waitStage: GenerationStage = GenerationStage.IDLE,
 ) {
     // 函数图像（M6.1）：消息里出现 f(x)=… / y=… 时，操作条给出「图像」入口
     var plotOf by remember { mutableStateOf<FunctionFinder.Found?>(null) }
@@ -86,7 +89,7 @@ fun InkMessageBlock(
             when (message.role) {
                 MessageRole.USER -> UserContent(message)
                 MessageRole.ASSISTANT ->
-                    AssistantContent(message, modelName, isLastAssistant, busy, onRetry, studyActions)
+                    AssistantContent(message, modelName, isLastAssistant, busy, onRetry, studyActions, waitStage)
             }
         }
         if (selectionMode) {
@@ -228,6 +231,7 @@ private fun AssistantContent(
     busy: Boolean,
     onRetry: () -> Unit,
     studyActions: StudyCardActions? = null,
+    waitStage: GenerationStage = GenerationStage.IDLE,
 ) {
     Column(Modifier.fillMaxWidth()) {
         Text(metaLine(message, modelName), fontSize = InkType.Caption, color = Ink.InkMid)
@@ -242,7 +246,7 @@ private fun AssistantContent(
 
         when {
             message.status == MessageStatus.SENDING && message.content.isEmpty() -> {
-                WaitingLine(message.createdAt)
+                WaitingLine(message.createdAt, waitStage)
             }
 
             message.status == MessageStatus.FAILED -> {
@@ -340,9 +344,9 @@ private fun ThinkPanel(messageId: Long, text: String, thinkMs: Long?) {
     }
 }
 
-/** 等待行（§2.2 / F2）：`正在思考…`，5 秒离散跳变「已等待 N 秒」 */
+/** 等待行（§2.2 / F2）：`正在思考…`，5 秒离散跳变「已等待 N 秒」；M6.2 按阶段换词 */
 @Composable
-private fun WaitingLine(startedAt: Long) {
+private fun WaitingLine(startedAt: Long, stage: GenerationStage = GenerationStage.IDLE) {
     var elapsed by remember { mutableIntStateOf(0) }
     LaunchedEffect(startedAt) {
         while (true) {
@@ -351,11 +355,25 @@ private fun WaitingLine(startedAt: Long) {
             elapsed = s / 5 * 5
         }
     }
+    // 分相文案：让用户分得清「还没连上」和「模型在想」，而不是一律「正在思考」
+    val head = when (stage) {
+        GenerationStage.CONNECTING -> "正在连接…"
+        GenerationStage.WAITING_FIRST -> "等待回答…"
+        GenerationStage.STREAMING -> "接收中…"
+        GenerationStage.IDLE -> "正在思考…"
+    }
     Text(
-        text = if (elapsed < 5) "正在思考…" else "正在思考…已等待 ${elapsed}秒",
+        text = if (elapsed < 5) head else "$head 已等待 ${elapsed}秒",
         fontSize = InkType.Alt,
         color = Ink.InkMid,
     )
+    if (elapsed >= 30) {
+        Text(
+            text = "网络较慢，可点右下「停止」后重试。",
+            fontSize = InkType.Caption,
+            color = Ink.InkMid,
+        )
+    }
 }
 
 /** 失败/中止后的重试入口（§2.1 A10；仅最后一条回答开放） */

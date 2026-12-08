@@ -12,13 +12,19 @@ import com.ink.chat.data.repo.TextFileManager
 import com.ink.chat.data.repo.UploadManager
 import com.ink.chat.domain.model.ConversationUsage
 import com.ink.chat.domain.model.ErrorAction
+import com.ink.chat.domain.model.GenerationStage
 import com.ink.chat.domain.model.Message
+import com.ink.chat.domain.model.MessageRole
+import com.ink.chat.domain.model.MessageStatus
 import com.ink.chat.domain.model.OutgoingAttachment
 import com.ink.chat.domain.model.OutgoingTextFile
 import com.ink.chat.domain.model.SendOutcome
 import com.ink.chat.domain.model.StudyCard
 import com.ink.chat.domain.model.StudyMode
 import com.ink.chat.domain.model.ThinkLevel
+import com.ink.chat.network.GenerationTracker
+import com.ink.chat.network.StreamPhase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -116,16 +122,52 @@ class ChatViewModel(
     /** 当前生成任务（发送/重试共用）；点「停止」时取消它（§2.1 A4） */
     private var sendJob: Job? = null
 
+    /** 孤儿收敛中的 id（防重入：reclaim 本身会触发 messages 再发一次） */
+    private val reclaiming = mutableSetOf<Long>()
+
+    /**
+     * 生成阶段流（按回答 id 索引；M6.2）。
+     * UI 用它把「正在思考…」拆成「连接中 / 等待回答 / 接收中」，让用户知道该等还是该停。
+     */
+    val stages: StateFlow<Map<Long, GenerationStage>> = GenerationTracker.states
+        .map { snapshot -> snapshot.mapValues { (_, v) -> v.phase.toStage() } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
     init {
         viewModelScope.launch {
-            // 清扫上次运行遗留的悬挂 sending（进程被杀等）再挂载会话
-            chatRepo.cleanupDanglingSending()
             // 已有槽位（列表页切换/新建过）则沿用；否则取最近会话或新建
             if (holder.current.value == null) {
                 holder.current.value = chatRepo.ensureConversation()
             }
             refreshWrongBookCount()
+            // 注：旧的「启动清扫」把全库悬挂 sending 一律改成 canceled，文案是「已中止」，
+            // 用户看不出是「上次生成被系统打断」。现在改由下面的登记表收敛统一处理为
+            // failed +「上次生成中断，可重试。」，语义更准，且不影响其他会话（打开时才收敛）。
         }
+        // M6.2 孤儿收敛：列表里出现「sending 但进程内没有活动任务」的行，立刻收敛为 failed，
+        // 用户马上能点「重试」——这是「一直显示已思考 N 秒」的根治手段。
+        viewModelScope.launch {
+            messages.collect { list ->
+                list.forEach { m ->
+                    if (m.role != MessageRole.ASSISTANT || m.status != MessageStatus.SENDING) return@forEach
+                    if (GenerationTracker.isActive(m.id) || m.id in reclaiming) return@forEach
+                    reclaiming += m.id
+                    try {
+                        chatRepo.reclaimOrphanSending(m.id)
+                    } catch (t: Throwable) {
+                        // 收敛失败不能影响界面：下一轮列表刷新会再试
+                    } finally {
+                        reclaiming -= m.id
+                    }
+                }
+            }
+        }
+    }
+
+    private fun StreamPhase.toStage(): GenerationStage = when (this) {
+        StreamPhase.CONNECTING -> GenerationStage.CONNECTING
+        StreamPhase.WAITING_FIRST -> GenerationStage.WAITING_FIRST
+        StreamPhase.STREAMING -> GenerationStage.STREAMING
     }
 
     /** 对话页完成目标消息跳转后调用（清除待处理标记） */
@@ -159,21 +201,18 @@ class ChatViewModel(
             _notice.value = Notice("文件正在读取，请稍候。")
             return
         }
-        sendJob = viewModelScope.launch {
+        // 附件随发送动作消费（失败可经「重新生成」重发原图 / 原文）
+        _pendingImage.value = null
+        _pendingFile.value = null
+        startGeneration {
             val id = holder.current.filterNotNull().first()
-            _sending.value = true
-            // 附件随发送动作消费（失败可经「重新生成」重发原图 / 原文）
-            _pendingImage.value = null
-            _pendingFile.value = null
-            try {
-                val att = img?.let { listOf(OutgoingAttachment(it.fileId, it.fileName)) } ?: emptyList()
-                val files = file?.let { listOf(OutgoingTextFile(it.fileName, it.content)) } ?: emptyList()
-                handleOutcome(
-                    chatRepo.send(id, t, att, files, extraSystemPrompt = studyMode.value.prompt.ifBlank { null })
-                )
-            } finally {
-                _sending.value = false
-            }
+            val att = img?.let { listOf(OutgoingAttachment(it.fileId, it.fileName)) } ?: emptyList()
+            val files = file?.let { listOf(OutgoingTextFile(it.fileName, it.content)) } ?: emptyList()
+            chatRepo.send(
+                id, t, att, files,
+                extraSystemPrompt = studyMode.value.prompt.ifBlank { null },
+                visionModel = pickVisionModel(),
+            )
         }
     }
 
@@ -246,23 +285,76 @@ class ChatViewModel(
 
     /** 停止生成：取消请求；半截内容由 Repository 以 canceled 落库（§2.1 A4） */
     fun stop() {
+        // M6.2：任何阶段都能停——取消协程后网络层的 cancelWatcher 立刻打断阻塞 IO
+        // （连接中 / 等待首字 / 接收中 / 重试退避都一样），Repository 在 NonCancellable 里落盘半截内容。
         sendJob?.cancel()
+        // 兜底：任务已结束但 UI 仍停在「生成中」的极端情况，立即复位，避免发送键再也按不动
+        if (sendJob?.isActive != true) _sending.value = false
     }
 
     /** 重试 / 重新生成（§2.1 A5/A10）：复用目标回答行、原样重发 */
     fun retry(message: Message) {
         if (_sending.value) return
-        sendJob = viewModelScope.launch {
+        startGeneration {
             val id = holder.current.filterNotNull().first()
-            _sending.value = true
+            chatRepo.regenerate(
+                id, message.id,
+                extraSystemPrompt = studyMode.value.prompt.ifBlank { null },
+                visionModel = pickVisionModel(),
+            )
+        }
+    }
+
+    /**
+     * 生成任务统一入口（M6.2）：把 `_sending` 与 Job 生命周期绑定。
+     *
+     * 旧实现只靠 `finally { _sending = false }`：一旦协程被外部因素挂住（连接假死、后台冻结），
+     * `finally` 永远不执行，`_sending` 就一直是 true —— 发送键变成「停止」、重试被 return 掉，
+     * 只有重启 App 才能恢复（用户实测）。现在额外用 `invokeOnCompletion` 兜住所有结束路径。
+     */
+    private fun startGeneration(block: suspend () -> SendOutcome) {
+        if (_sending.value) return
+        _sending.value = true
+        val job = viewModelScope.launch {
             try {
-                handleOutcome(
-                    chatRepo.regenerate(id, message.id, extraSystemPrompt = studyMode.value.prompt.ifBlank { null })
-                )
+                handleOutcome(block())
+            } catch (ce: CancellationException) {
+                // 用户中止：Repository 已把半截内容落成 canceled，这里不弹错误提示
+            } catch (t: Throwable) {
+                // 兜底：生成链路以外的异常（数据库、IO 装配等）不能把进程带崩，
+                // 统一转成可重试的内联提示（旧版本这里会一路抛到 UncaughtHandler）。
+                _notice.value = Notice("请求失败，请重试。", isError = true, action = ErrorAction.RETRY)
             } finally {
                 _sending.value = false
             }
         }
+        job.invokeOnCompletion {
+            _sending.value = false
+            if (sendJob === job) sendJob = null
+        }
+        sendJob = job
+    }
+
+    /**
+     * 选一个可用的视觉模型（M6.2）。
+     * 旧实现写死 `deepseek-flash`，模型改名后带图请求会 400，而界面只提示「请求格式错误」。
+     * 现在优先用 /models 缓存里带 vision / vl 的，其次带 flash 的；都没有则返回 null，
+     * 由 Repository 走兜底常量（并靠服务端错误详情给出可执行提示）。
+     */
+    private suspend fun pickVisionModel(): String? = runCatching {
+        val models = settingsRepo.cachedModels()
+        models.firstOrNull { id ->
+            val l = id.lowercase()
+            l.contains("vision") || l.contains("-vl") || l.contains("vl-") || l.endsWith("vl")
+        } ?: models.firstOrNull { it.contains("flash", ignoreCase = true) }
+    }.getOrNull()
+
+    override fun onCleared() {
+        // 离开对话页：取消在途生成（Repository 会落成 canceled）并复位发送态，
+        // 避免再进来时「停止」按钮点不动或发送被吞。
+        sendJob?.cancel()
+        _sending.value = false
+        super.onCleared()
     }
 
     /** 单条删除（§2.1 A8） */

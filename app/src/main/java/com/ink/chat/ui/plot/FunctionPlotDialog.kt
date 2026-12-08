@@ -8,26 +8,24 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
@@ -37,6 +35,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.ink.chat.ui.components.inkClickable
+import com.ink.chat.ui.markdown.TexUnicode
 import com.ink.chat.ui.theme.Ink
 import com.ink.chat.ui.theme.InkType
 import kotlin.math.abs
@@ -44,94 +43,222 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.log10
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.pow
 
 /**
- * 函数图像弹窗（M6.1）。
+ * 函数图像弹窗（M6.1；0.9.4 重做视野与多函数切换）。
  *
- * 屏幕中心弹出一块方形画布：网格 + 坐标轴 + 曲线 + 刻度数字。
- * 墨水屏约束：无动画、无手势缩放（用四个按钮代替）、线条 1.5dp。
+ * 交互（墨水屏：零动画、无手势缩放，全部走按钮）：
+ * - 同一消息里有多条可绘图函数时，顶部出现 `1 2 3…` 编号与「叠加」开关；
+ * - `放大/缩小/←/→` 调整横轴窗口，`拟合` 回到该函数的建议视野并重算纵轴；
+ * - 纵轴始终按当前横轴窗口内的样本自动收口（2%–98% 分位 + 15% 余量），
+ *   `tan x` 这类有竖直渐近线的函数不会被压成一条直线；
+ * - 解析失败不再给「空白画布」，直接说明「这个式子没法画成 y=f(x) 的图像」。
+ * - 0.9.5：级数（`\sum`）可画；无穷/超长求和是截断近似，标题下方 11sp 灰字给出 [FunctionExpr.Analysis.approxNote]。
  *
- * 采样策略：横向 640 点；纵向按 2%–98% 分位裁剪后再留 15% 余量，
- * 这样 `tan x` 之类的竖直渐近线不会把画面压成一条直线。
+ * 采样：横向 720 点；非有限值 / 巨大跳变处断开（分段、渐近线不连线）。
  */
 @Composable
 fun FunctionPlotDialog(
     label: String,
     tex: String,
     onDismiss: () -> Unit,
+    /** 同一消息内的全部候选（可选；为空时只画当前这一条） */
+    series: List<FunctionFinder.Found> = emptyList(),
+    /** 打开时高亮的候选下标 */
+    initialIndex: Int = 0,
 ) {
-    val fn = remember(tex) { FunctionExpr.compile(tex) }
-    // 横向可视范围（缩放用）
-    var span by remember(tex) { mutableStateOf(20.0) }
-    var center by remember(tex) { mutableStateOf(0.0) }
+    val all = remember(series) {
+        if (series.isEmpty()) listOf(FunctionFinder.Found(label, tex)) else series
+    }
+    var index by remember(series, initialIndex) {
+        mutableStateOf(initialIndex.coerceIn(0, (all.size - 1).coerceAtLeast(0)))
+    }
+    var overlay by remember { mutableStateOf(false) }
+
+    val current = all.getOrNull(index) ?: FunctionFinder.Found(label, tex)
+    val analysis = remember(current.tex) { FunctionExpr.analyze(current.tex) }
+
+    // 横轴窗口（span 用变焦比例记录，切换函数时按建议视野复位）
+    var center by remember(current.tex) { mutableStateOf<Double?>(null) }
+    var span by remember(current.tex) { mutableStateOf<Double?>(null) }
+    val baseLo = analysis?.suggestLo ?: -10.0
+    val baseHi = analysis?.suggestHi ?: 10.0
+    val curSpan = span ?: (baseHi - baseLo).coerceAtLeast(0.5)
+    val curCenter = center ?: ((baseLo + baseHi) / 2)
+    val xmin = curCenter - curSpan / 2
+    val xmax = curCenter + curSpan / 2
+
+    // 叠加模式下的曲线集合
+    val curves = remember(all, index, overlay) {
+        if (!overlay) listOf(current) else all
+    }
+    val plotted = remember(curves) {
+        curves.mapNotNull { f ->
+            FunctionExpr.analyze(f.tex)?.let { Triple(f.label, it, f) }
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Box(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
             contentAlignment = Alignment.Center
         ) {
             Column(
                 Modifier
-                    .widthIn(max = 480.dp)
+                    .widthIn(max = 520.dp)
                     .fillMaxWidth()
-                    // 高度按屏幕 92% 收口，画布用 weight 吃掉剩余空间（小屏也不会溢出）
                     .fillMaxHeight(0.92f)
                     .background(Ink.Paper)
                     .border(Ink.FocusLine, Ink.Ink)
                     .padding(12.dp)
             ) {
+                Text("函数图像", fontSize = InkType.Caption, color = Ink.InkMid)
                 Text(
-                    text = "函数图像",
-                    fontSize = InkType.Caption,
-                    color = Ink.InkMid,
-                )
-                Text(
-                    text = label,
+                    text = prettyLabel(current.label),
                     fontSize = InkType.Title,
                     fontWeight = FontWeight.SemiBold,
                     color = Ink.Ink,
+                    maxLines = 2
                 )
-                Spacer(Modifier.height(8.dp))
+                // 级数近似说明（0.9.5）：无穷级数按固定项数截断、超长有限和也会截断——
+                // 画的不是精确值时必须说清楚，否则用户会当成真值看。没有说明时不占位。
+                val approxNote = analysis?.approxNote
+                if (approxNote != null) {
+                    Text(
+                        text = approxNote,
+                        fontSize = 11.sp,
+                        color = Ink.InkMid,
+                        maxLines = 2
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
 
-                val xmin = center - span / 2
-                val xmax = center + span / 2
-                val data = remember(tex, xmin, xmax) { fn?.let { sample(it, xmin, xmax) } }
+                // —— 多函数切换（只有一条时不占位）——
+                if (all.size > 1) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        all.forEachIndexed { i, f ->
+                            val on = if (overlay) false else i == index
+                            Box(
+                                Modifier
+                                    .height(Ink.Touch)
+                                    .widthIn(min = 40.dp)
+                                    .padding(end = 4.dp)
+                                    .border(if (on) Ink.StrongLine else Ink.Hairline, if (on) Ink.Ink else Ink.Line)
+                                    .inkClickable(enabled = !overlay) {
+                                        if (!overlay) {
+                                            index = i
+                                            center = null
+                                            span = null
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = (i + 1).toString(),
+                                    fontSize = InkType.Alt,
+                                    color = if (on) Ink.Ink else Ink.InkMid,
+                                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Box(
+                            Modifier
+                                .height(Ink.Touch)
+                                .border(if (overlay) Ink.StrongLine else Ink.Hairline, if (overlay) Ink.Ink else Ink.Line)
+                                .inkClickable { overlay = !overlay }
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "叠加",
+                                fontSize = InkType.Caption,
+                                color = if (overlay) Ink.Ink else Ink.InkMid,
+                                fontWeight = if (overlay) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                    }
+                }
 
-                if (fn == null || data == null) {
+                if (analysis == null) {
                     Box(
                         Modifier.fillMaxWidth().weight(1f).border(Ink.Hairline, Ink.Line),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("这个式子没法画成 y=f(x) 的图像", fontSize = InkType.Alt, color = Ink.InkMid)
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("这个式子没法画成 y=f(x) 的图像", fontSize = InkType.Alt, color = Ink.InkMid)
+                            Spacer(Modifier.height(4.dp))
+                            Text("只支持一元显函数；方程、分段函数、积分、连乘、极限与三层以上求和不画。", fontSize = InkType.Caption, color = Ink.InkMid)
+                        }
                     }
                 } else {
-                    PlotCanvas(data, Modifier.fillMaxWidth().weight(1f))
+                    val yRange = remember(curves, xmin, xmax) {
+                        fitYRange(plotted.map { it.second.fn }, xmin, xmax)
+                    }
+                    PlotCanvas(
+                        curves = plotted,
+                        xmin = xmin,
+                        xmax = xmax,
+                        yRange = yRange,
+                        modifier = Modifier.fillMaxWidth().weight(1f)
+                    )
                 }
 
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "x ∈ [" + fmt(xmin) + ", " + fmt(xmax) + "]   " +
-                        if (data != null) "y ∈ [" + fmt(data.ymin) + ", " + fmt(data.ymax) + "]" else "",
+                    text = axisText(xmin, xmax, analysis),
                     fontSize = InkType.Caption,
                     color = Ink.InkMid,
+                    maxLines = 2
                 )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PlotButton("放大") { span = (span / 1.6).coerceAtLeast(0.5) }
-                    PlotButton("缩小") { span = (span * 1.6).coerceAtMost(400.0) }
-                    PlotButton("←") { center -= span * 0.25 }
-                    PlotButton("→") { center += span * 0.25 }
-                    PlotButton("复位") { span = 20.0; center = 0.0 }
+                if (analysis != null && all.size > 1 && !overlay) {
+                    Text(
+                        text = "共 ${all.size} 条可绘图函数，点编号切换或「叠加」对比。",
+                        fontSize = InkType.Caption,
+                        color = Ink.InkMid
+                    )
                 }
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PlotButton("放大") {
+                        span = (curSpan / 1.6).coerceAtLeast(1e-3)
+                        center = curCenter
+                    }
+                    PlotButton("缩小") {
+                        span = (curSpan * 1.6).coerceAtMost(4000.0)
+                        center = curCenter
+                    }
+                    PlotButton("←") {
+                        center = curCenter - curSpan * 0.25
+                        span = curSpan
+                    }
+                    PlotButton("→") {
+                        center = curCenter + curSpan * 0.25
+                        span = curSpan
+                    }
+                    PlotButton("拟合") {
+                        val a = analysis
+                        if (a != null) {
+                            center = (a.suggestLo + a.suggestHi) / 2
+                            span = (a.suggestHi - a.suggestLo).coerceAtLeast(0.5)
+                        } else {
+                            center = 0.0
+                            span = 20.0
+                        }
+                    }
+                }
+                Spacer(Modifier.height(2.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     Box(
-                        Modifier.inkClickable(onDismiss).padding(horizontal = 12.dp, vertical = 12.dp)
+                        Modifier.inkClickable(onDismiss).height(Ink.Touch).padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         Text("关闭", fontSize = InkType.Alt, color = Ink.Ink, fontWeight = FontWeight.SemiBold)
                     }
@@ -151,41 +278,43 @@ private fun PlotButton(label: String, onClick: () -> Unit) {
             .padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(label, fontSize = InkType.Alt, color = Ink.Ink)
+        Text(label, fontSize = InkType.Caption, color = Ink.Ink, maxLines = 1)
     }
 }
 
-// —— 采样 ——
+// —— 视野计算 ——
 
-private class PlotData(
-    val xs: DoubleArray,
-    val ys: DoubleArray,
-    val ymin: Double,
-    val ymax: Double,
-)
-
-private fun sample(fn: (Double) -> Double, xmin: Double, xmax: Double): PlotData? {
-    val n = 640
-    val xs = DoubleArray(n + 1)
-    val ys = DoubleArray(n + 1)
-    var finiteCount = 0
-    for (i in 0..n) {
-        val x = xmin + (xmax - xmin) * i / n
-        xs[i] = x
-        val y = runCatching { fn(x) }.getOrDefault(Double.NaN)
-        ys[i] = if (y.isFinite()) y else Double.NaN
-        if (ys[i].isFinite()) finiteCount++
+/**
+ * 按当前横轴窗口自动收口纵轴：取所有可见样本的 2%–98% 分位再留 15% 余量。
+ * 这样 `tan x`、`1/x` 的竖直渐近线不会把画面压扁；无样本时退到 [-1,1]。
+ */
+private fun fitYRange(fns: List<(Double) -> Double>, xmin: Double, xmax: Double): Pair<Double, Double>? {
+    if (fns.isEmpty()) return null
+    val n = 480
+    val samples = ArrayList<Double>(n * fns.size)
+    for (f in fns) {
+        for (i in 0..n) {
+            val x = xmin + (xmax - xmin) * i / n
+            val y = runCatching { f(x) }.getOrNull() ?: continue
+            if (y.isFinite()) samples += y
+        }
     }
-    if (finiteCount < 4) return null
-
-    val finite = ys.filter { it.isFinite() }.sorted()
-    if (finite.isEmpty()) return null
-    val lo = finite[(finite.size * 0.02).toInt().coerceIn(0, finite.size - 1)]
-    val hi = finite[(finite.size * 0.98).toInt().coerceIn(0, finite.size - 1)]
+    if (samples.size < 4) return null
+    samples.sort()
+    val lo = samples[(samples.size * 0.02).toInt().coerceIn(0, samples.size - 1)]
+    val hi = samples[(samples.size * 0.98).toInt().coerceIn(0, samples.size - 1)]
     var ymin = lo
     var ymax = hi
     if (!ymin.isFinite() || !ymax.isFinite()) return null
-    if (ymax - ymin < 1e-6) {
+    // 0.9.6：2%–98% 截尾是为了压住 tan/1x 这类渐近线，但有界函数（Takagi、平滑隆起、
+    // 分段常值）真正的极值会被裁掉，曲线贴着边框被拉直。极值跨度与截尾跨度同量级时并入真实极值。
+    val trueMin = samples.first()
+    val trueMax = samples.last()
+    if (trueMax - trueMin <= (hi - lo) * 4.0 + 1e-9) {
+        ymin = trueMin
+        ymax = trueMax
+    }
+    if (ymax - ymin < 1e-9) {
         val pad = max(1.0, abs(ymax) * 0.2)
         ymin -= pad
         ymax += pad
@@ -194,13 +323,32 @@ private fun sample(fn: (Double) -> Double, xmin: Double, xmax: Double): PlotData
         ymin -= pad
         ymax += pad
     }
-    return PlotData(xs, ys, ymin, ymax)
+    return ymin to ymax
+}
+
+private fun axisText(xmin: Double, xmax: Double, a: FunctionExpr.Analysis?): String {
+    val sb = StringBuilder()
+    sb.append("x ∈ [").append(fmt(xmin)).append(", ").append(fmt(xmax)).append(']')
+    val d = a?.domain
+    if (d != null && d.finite && d.hi > d.lo) {
+        sb.append("   定义域 ")
+            .append(if (d.loOpen) '(' else '[')
+            .append(fmt(d.lo)).append(", ").append(fmt(d.hi))
+            .append(if (d.hiOpen) ')' else ']')
+    }
+    return sb.toString()
 }
 
 // —— 绘制 ——
 
 @Composable
-private fun PlotCanvas(data: PlotData, modifier: Modifier) {
+private fun PlotCanvas(
+    curves: List<Triple<String, FunctionExpr.Analysis, FunctionFinder.Found>>,
+    xmin: Double,
+    xmax: Double,
+    yRange: Pair<Double, Double>?,
+    modifier: Modifier,
+) {
     val measurer = rememberTextMeasurer()
     val paper = Ink.Paper
     val gridColor = Ink.Line
@@ -211,11 +359,9 @@ private fun PlotCanvas(data: PlotData, modifier: Modifier) {
     Canvas(modifier.background(paper).border(Ink.Hairline, gridColor)) {
         val w = size.width
         val h = size.height
-        val xmin = data.xs.first()
-        val xmax = data.xs.last()
-        val ymin = data.ymin
-        val ymax = data.ymax
-        if (xmax <= xmin || ymax <= ymin) return@Canvas
+        if (w <= 0f || h <= 0f || xmax <= xmin) return@Canvas
+        val (ymin, ymax) = yRange ?: (-1.0 to 1.0)
+        if (ymax <= ymin) return@Canvas
 
         val px = { x: Double -> ((x - xmin) / (xmax - xmin) * w).toFloat() }
         val py = { y: Double -> (h - (y - ymin) / (ymax - ymin) * h).toFloat() }
@@ -236,70 +382,104 @@ private fun PlotCanvas(data: PlotData, modifier: Modifier) {
         }
 
         // 坐标轴
-        if (0.0 in xmin..xmax) drawLine(ink, Offset(px(0.0), 0f), Offset(px(0.0), h), 2.4f)
-        if (0.0 in ymin..ymax) drawLine(ink, Offset(0f, py(0.0)), Offset(w, py(0.0)), 2.4f)
+        if (0.0 in xmin..xmax) drawLine(ink, Offset(px(0.0), 0f), Offset(px(0.0), h), 2.2f)
+        if (0.0 in ymin..ymax) drawLine(ink, Offset(0f, py(0.0)), Offset(w, py(0.0)), 2.2f)
 
-        // 刻度数字
+        // 刻度数字（太密就自动跳过）
         val axisY = if (0.0 in ymin..ymax) py(0.0) else h - 4f
         val axisX = if (0.0 in xmin..xmax) px(0.0) else 4f
-        fun drawXTicks(step: Double) {
-            if (step <= 0) return
-            if ((xmax - xmin) / step > 24) return
-            var v = ceil(xmin / step) * step
-            while (v <= xmax) {
-                if (abs(v) > step / 2) {
-                    val layout = measurer.measure(fmt(v), labelStyle)
-                    val left = (px(v) - layout.size.width / 2f)
-                        .coerceIn(0f, (w - layout.size.width).coerceAtLeast(0f))
-                    val top = (axisY + 3f).coerceAtMost((h - layout.size.height).coerceAtLeast(0f))
-                    drawText(layout, topLeft = Offset(left, top))
-                }
-                v += step
+        val maxLabels = 12
+        val stepCount = ((xmax - xmin) / sx).toInt()
+        val skipX = if (stepCount > maxLabels) (stepCount + maxLabels - 1) / maxLabels else 1
+        var xTick = 0
+        var vx = ceil(xmin / sx) * sx
+        while (vx <= xmax) {
+            if (abs(vx) > sx / 2 && xTick % skipX == 0) {
+                val layout = measurer.measure(fmt(vx), labelStyle)
+                val left = (px(vx) - layout.size.width / 2f)
+                    .coerceIn(0f, (w - layout.size.width).coerceAtLeast(0f))
+                val top = (axisY + 3f).coerceAtMost((h - layout.size.height).coerceAtLeast(0f))
+                drawText(layout, topLeft = Offset(left, top))
             }
+            vx += sx
+            xTick++
         }
-        fun drawYTicks(step: Double) {
-            if (step <= 0) return
-            if ((ymax - ymin) / step > 24) return
-            var v = ceil(ymin / step) * step
-            while (v <= ymax) {
-                if (abs(v) > step / 2) {
-                    val layout = measurer.measure(fmt(v), labelStyle)
-                    val left = (axisX + 3f).coerceAtMost((w - layout.size.width).coerceAtLeast(0f))
-                    val top = (py(v) - layout.size.height).coerceIn(0f, (h - layout.size.height).coerceAtLeast(0f))
-                    drawText(layout, topLeft = Offset(left, top))
-                }
-                v += step
+        val yStepCount = ((ymax - ymin) / sy).toInt()
+        val skipY = if (yStepCount > maxLabels) (yStepCount + maxLabels - 1) / maxLabels else 1
+        var yTick = 0
+        var vy = ceil(ymin / sy) * sy
+        while (vy <= ymax) {
+            if (abs(vy) > sy / 2 && yTick % skipY == 0) {
+                val layout = measurer.measure(fmt(vy), labelStyle)
+                val left = (axisX + 3f).coerceAtMost((w - layout.size.width).coerceAtLeast(0f))
+                val top = (py(vy) - layout.size.height)
+                    .coerceIn(0f, (h - layout.size.height).coerceAtLeast(0f))
+                drawText(layout, topLeft = Offset(left, top))
             }
+            vy += sy
+            yTick++
         }
-        drawXTicks(sx)
-        drawYTicks(sy)
 
-        // 曲线（遇到非有限值 / 巨大跳变就断开）
-        val path = Path()
-        var started = false
-        val jumpLimit = (ymax - ymin) * 3
-        var prevY = Double.NaN
-        val pad = (ymax - ymin) * 2
-        for (i in data.xs.indices) {
-            val y = data.ys[i]
-            if (!y.isFinite()) {
-                started = false
-                prevY = Double.NaN
-                continue
+        // 曲线：裁剪在画布内；非有限值 / 巨跳断开
+        clipRect {
+            val n = 720
+            val jumpLimit = max((ymax - ymin) * 1.5, 1e-9)
+            curves.forEachIndexed { idx, (_, analysis, _) ->
+                val fn = analysis.fn
+                val path = Path()
+                var started = false
+                var prevY = Double.NaN
+                val domain = analysis.domain
+                val dash = when (idx) {
+                    0 -> null
+                    1 -> PathEffect.dashPathEffect(floatArrayOf(10f, 6f))
+                    2 -> PathEffect.dashPathEffect(floatArrayOf(3f, 5f))
+                    3 -> PathEffect.dashPathEffect(floatArrayOf(14f, 5f, 3f, 5f))
+                    else -> PathEffect.dashPathEffect(floatArrayOf(2f, 4f))
+                }
+                for (i in 0..n) {
+                    val x = xmin + (xmax - xmin) * i / n
+                    if (domain != null && !domain.contains(x)) {
+                        started = false
+                        prevY = Double.NaN
+                        continue
+                    }
+                    val y = runCatching { fn(x) }.getOrNull() ?: Double.NaN
+                    if (!y.isFinite() || abs(y) > 1e7) {
+                        started = false
+                        prevY = Double.NaN
+                        continue
+                    }
+                    if (started && prevY.isFinite() && abs(y - prevY) > jumpLimit) started = false
+                    val cx = px(x)
+                    val cy = py(y)
+                    if (!started) {
+                        path.moveTo(cx, cy)
+                        started = true
+                    } else {
+                        path.lineTo(cx, cy)
+                    }
+                    prevY = y
+                }
+                drawPath(path, ink, style = Stroke(width = if (idx == 0) 3.2f else 2.2f, pathEffect = dash))
             }
-            if (started && prevY.isFinite() && abs(y - prevY) > jumpLimit) started = false
-            val cx = px(data.xs[i])
-            val cy = py(y.coerceIn(ymin - pad, ymax + pad))
-            if (!started) {
-                path.moveTo(cx, cy)
-                started = true
-            } else {
-                path.lineTo(cx, cy)
-            }
-            prevY = y
         }
-        drawPath(path, ink, style = Stroke(width = 3.2f))
     }
+}
+
+/**
+ * 弹窗标题用的函数标签（0.9.5）：LaTeX 走 [TexUnicode] 转 Unicode 近似，
+ * 否则级数公式会把 `\sum_{n=0}^{\infty}\left(\frac12\right)…` 原文吐在标题上；
+ * 过长再截断，避免两行标题把弹窗顶满。
+ */
+private fun prettyLabel(label: String): String {
+    val raw = if (label.contains('\\')) {
+        runCatching { TexUnicode.toUnicode(label) }.getOrDefault(label)
+    } else {
+        label
+    }
+    val t = raw.trim().replace("\\", "")
+    return if (t.length > 56) t.take(56) + "…" else t
 }
 
 /** 1 / 2 / 5 × 10^k 中的「好看刻度」 */
@@ -321,9 +501,10 @@ private fun fmt(v: Double): String {
     if (abs(v) < 1e-9) return "0"
     val a = abs(v)
     return when {
-        a >= 1000 || a < 0.01 -> String.format("%.1e", v)
-        a >= 10 -> String.format("%.0f", v)
-        a >= 1 -> String.format("%.1f", v).removeSuffix(".0")
-        else -> String.format("%.2f", v).removeSuffix("0").removeSuffix(".0")
+        a >= 1e5 || a < 1e-3 -> String.format("%.1e", v)
+        a >= 1000 -> String.format("%.0f", v)
+        a >= 10 -> String.format("%.1f", v).removeSuffix(".0")
+        a >= 1 -> String.format("%.2f", v).removeSuffix("0").removeSuffix(".")
+        else -> String.format("%.3f", v).removeSuffix("0").removeSuffix(".")
     }
 }

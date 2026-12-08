@@ -3,6 +3,7 @@ package com.ink.chat.ui.study
 import com.ink.chat.domain.model.StudyCard
 import com.ink.chat.domain.model.StudyOption
 import com.ink.chat.domain.model.StudyWord
+import com.ink.chat.util.SafeRegex
 
 /**
  * 学习卡片解析器（M6.0）。
@@ -28,20 +29,20 @@ object StudyCardParser {
     private enum class Kind { STEM, ANSWER, EXPLAIN, TAGS, DIFF, PASSAGE, VOCAB }
 
     /** 小节标题：`【题目】` / `**题目**：` / `题目：` 三种写法 */
-    private val MARKER = Regex(
+    private val MARKER = SafeRegex.of(
         "^\\s*(?:【\\s*([^】]{1,10})\\s*】" +
             "|\\*\\*\\s*([^*]{1,10}?)\\s*\\*\\*\\s*[:：]?" +
             "|([\\u4e00-\\u9fa5A-Za-z]{1,6})\\s*[:：])\\s*(.*)$"
     )
 
     /** 选项行：`A. …` / `A、…` / `A．…` / `A) …` / `A：…` / `(A) …` */
-    private val OPTION = Regex("^\\s*(?:[（(]?\\s*([A-Ha-h])\\s*[)）]?\\s*[.、．:：)）]\\s*)(.+)$")
+    private val OPTION = SafeRegex.of("^\\s*(?:[（(]?\\s*([A-Ha-h])\\s*[)）]?\\s*[.、．:：)）]\\s*)(.+)$")
 
     /** 行内选项标号：`A.` / `B、` / `C) ` / `D．`（前面只能是行首或空白 / 逗号） */
-    private val INLINE_OPTION = Regex("""(?:^|[\s，,;；])([A-H])[.、．)）]\s*""")
+    private val INLINE_OPTION = SafeRegex.of("""(?:^|[\s，,;；])([A-H])[.、．)）]\s*""")
 
     /** 标签分隔符 */
-    private val TAG_SPLIT = Regex("[·•|｜、,，/／;；]+")
+    private val TAG_SPLIT = SafeRegex.of("[·•|｜、,，/／;；]+")
 
     private fun markerWord(m: MatchResult): String =
         m.groupValues[1].ifBlank { m.groupValues[2].ifBlank { m.groupValues[3] } }
@@ -72,6 +73,15 @@ object StudyCardParser {
      */
     fun segments(text: String): List<Segment> {
         if (text.isBlank()) return emptyList()
+        return try {
+            segmentsUnsafe(text)
+        } catch (t: Throwable) {
+            // 解析异常一律退化为普通 Markdown：宁可没有题卡，也不能吞掉正文 / 崩界面
+            listOf(Segment.Prose(text))
+        }
+    }
+
+    private fun segmentsUnsafe(text: String): List<Segment> {
         val lines = text.split('\n')
 
         // 预扫描：材料里是否有「题目」小节。
@@ -295,7 +305,7 @@ object StudyCardParser {
         private fun parseWord(line: String): StudyWord? {
             val t = line.trim().trim('-', '·', '•', ' ').removePrefix("【").removeSuffix("】")
             if (t.isEmpty()) return null
-            val parts = t.split(Regex("\\s+"), limit = 2)
+            val parts = t.split(SafeRegex.of("\\s+"), limit = 2)
             if (parts.size < 2) return null
             val word = parts[0].trim()
             if (word.isEmpty() || word.length > 24) return null

@@ -13,8 +13,8 @@ android {
     applicationId = "com.ink.chat"
     minSdk = 23
     targetSdk = 34
-    versionCode = 16
-    versionName = "0.9.3"
+    versionCode = 21
+    versionName = "0.9.8"
   }
 
   buildFeatures {

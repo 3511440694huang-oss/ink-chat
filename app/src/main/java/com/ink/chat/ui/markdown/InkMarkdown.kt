@@ -425,16 +425,30 @@ private fun MathBlockView(b: MdBlock.MathBlock, color: Color) {
         )
         return
     }
-    // 能不能画成 y=f(x)：能的话在公式下方给一个「图像」按钮（M6.1）
-    val plottable = remember(b.tex) { FunctionExpr.looksPlottable(b.tex) }
+    // 能不能画成 y=f(x)：能画时在公式下方给一行显式「⊞ 看图像」。
+    // 0.9.4 只在右上角留 12sp ⊞（Ink.Line 1.98:1），用户反馈「没有函数查看的按钮」——太暗且无文字。
+    // 0.9.5 改为 13sp InkMid 小字 + 48dp 触区；公式本身不再整块可点：
+    // ① 免得一大块区域抢走「点消息选中」的点击（审计 P1-7）；② 不再给公式区叠 48dp 最小高度，省纵向空间。
+    val analysis = remember(b.tex) { FunctionExpr.analyze(b.tex) }
+    val plottable = analysis != null
     var showPlot by remember(b.tex) { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        // 公式区：保持可横向滚动、居中；不整块可点（点击交给下方入口行）。
+        Box(
+            Modifier
+                .fillMaxWidth(),
+            contentAlignment = Alignment.Center
+        ) {
             Box(Modifier.horizontalScroll(rememberScrollState())) {
                 Canvas(
                     Modifier
-                        .padding(vertical = 6.dp)
+                        .padding(vertical = 4.dp)
                         .size(
                             width = with(density) { box.width.toDp() },
                             height = with(density) { box.height.toDp() },
@@ -444,16 +458,20 @@ private fun MathBlockView(b: MdBlock.MathBlock, color: Color) {
                 }
             }
         }
+        // 显式入口：放在 horizontalScroll 外面，避免抢横向手势；整行（含左侧空白）都可点。
         if (plottable) {
             Box(
                 Modifier
-                    .height(40.dp)
-                    .border(Ink.Hairline, Ink.Line)
-                    .inkClickable { showPlot = true }
-                    .padding(horizontal = 10.dp),
-                contentAlignment = Alignment.Center
+                    .fillMaxWidth()
+                    .height(Ink.Touch)
+                    .inkClickable { showPlot = true },
+                contentAlignment = Alignment.CenterEnd
             ) {
-                Text("▣ 看图像", fontSize = InkType.Caption, color = Ink.Ink)
+                Text(
+                    text = "⊞ 看图像",
+                    fontSize = InkType.Caption,
+                    color = Ink.InkMid,
+                )
             }
         }
     }

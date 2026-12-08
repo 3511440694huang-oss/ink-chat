@@ -36,6 +36,10 @@ data class AppSettings(
     val studyMode: String = "off",
     /** 错题本：最近一次复习时间（M6.0） */
     val lastReviewAt: Long = 0L,
+    /** 自定义供应商（0.9.7；JSON 数组字符串；只存自定义，不含内置 DeepSeek） */
+    val providersJson: String = "",
+    /** 当前供应商 id（0.9.7）；默认 "deepseek" */
+    val activeProviderId: String = "deepseek",
 )
 
 class SettingsStore(private val context: Context) {
@@ -60,6 +64,12 @@ class SettingsStore(private val context: Context) {
         /** 学习模式场景（M6.0） */
         val STUDY_MODE = stringPreferencesKey("study_mode")
         val LAST_REVIEW_AT = longPreferencesKey("last_review_at")
+
+        /** 自定义供应商 JSON（0.9.7；只存自定义，不含内置） */
+        val PROVIDERS_JSON = stringPreferencesKey("providers_json")
+
+        /** 当前供应商 id（0.9.7；默认 deepseek） */
+        val ACTIVE_PROVIDER_ID = stringPreferencesKey("active_provider_id")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { p ->
@@ -80,6 +90,8 @@ class SettingsStore(private val context: Context) {
             fontId = p[Keys.FONT_ID] ?: "system",
             studyMode = p[Keys.STUDY_MODE] ?: "off",
             lastReviewAt = p[Keys.LAST_REVIEW_AT] ?: 0L,
+            providersJson = p[Keys.PROVIDERS_JSON] ?: "",
+            activeProviderId = p[Keys.ACTIVE_PROVIDER_ID] ?: "deepseek",
         )
     }
 
@@ -122,6 +134,12 @@ class SettingsStore(private val context: Context) {
 
     /** 记录一次复盘时间（M6.0；错题本按此提示「该整理了」） */
     suspend fun setLastReviewAt(ts: Long) = update { it[Keys.LAST_REVIEW_AT] = ts }
+
+    /** 自定义供应商 JSON（0.9.7；只存自定义，不含内置 DeepSeek） */
+    suspend fun setProviders(json: String) = update { it[Keys.PROVIDERS_JSON] = json }
+
+    /** 当前供应商 id（0.9.7；找不到时 repo 层回退内置） */
+    suspend fun setActiveProvider(id: String) = update { it[Keys.ACTIVE_PROVIDER_ID] = id }
 
     /** 备份恢复：批量写回显示 / 对话默认值 / 提示词 / 短语（不含 API Key——与设备密钥绑定，保持本机现值） */
     suspend fun restoreFrom(
